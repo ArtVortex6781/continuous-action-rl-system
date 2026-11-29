@@ -24,6 +24,10 @@ class UnsupportedSpaceError(UnsupportedConfigError):
     """Неподдерживаемое пространство наблюдений или действий."""
 
 
+class UnsupportedAlgorithmError(UnsupportedConfigError):
+    """Запрошенный алгоритм не поддерживается системой."""
+
+
 class EnvironmentSystemError(RLSystemError):
     """Базовая ошибка подсистемы Environment."""
 
