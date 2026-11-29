@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from rl_system.orchestrator import RunResult
     from rl_system.training import TrainingResult
 
 
@@ -70,3 +71,19 @@ class TrainingError(RLSystemError):
 
 class TrainingInterruptedError(TrainingError):
     """Обучение прервано пользователем; доступен частичный результат."""
+
+
+class OrchestratorError(RLSystemError):
+    """Базовая ошибка подсистемы Orchestrator."""
+
+
+class RunFinalizationError(OrchestratorError):
+    """Ошибка обязательной финализации после успешного обучения.
+
+    :param message: описание ошибки финализации.
+    :param result: результат Run без копирования истории метрик.
+    """
+
+    def __init__(self, message: str, result: "RunResult") -> None:
+        super().__init__(message)
+        self.result = result
