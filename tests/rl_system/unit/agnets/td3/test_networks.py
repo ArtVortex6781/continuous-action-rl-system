@@ -136,20 +136,6 @@ def test_actor_outputs_normalized_actions_without_environment_bound_scaling(acto
     assert np.all(actions < spec.action_low)
 
 
-@pytest.mark.parametrize(
-    "invalid_limit",
-    [0, 0.0, -0.003, float("nan"), float("inf"), -float("inf"),
-     True, False, None, "0.003"],
-)
-def test_actor_rejects_invalid_output_initializer_limits(actor_config, invalid_limit):
-    with pytest.raises(ValueError, match = "output_init_limit"):
-        build_actor(
-            _environment_spec(observation_dim = 3, action_dim = 1),
-            actor_config,
-            output_init_limit = invalid_limit,
-        )
-
-
 @pytest.fixture
 def critic_config() -> MLPConfig:
     return MLPConfig(

@@ -1,6 +1,5 @@
 """Keras network builders for TD3."""
 
-import math
 from typing import TYPE_CHECKING
 
 import keras
@@ -24,18 +23,10 @@ def build_actor(
 
     :param spec: validated environment dimensions.
     :param config: validated hidden-layer sizes and activations.
-    :param output_init_limit: positive finite half-width of the output kernel
-        initialization interval.
+    :param output_init_limit: validated half-width of the output kernel
+    initialization interval.
     :return: uncompiled Keras Actor with output shape ``(batch, action_dim)``.
-    :raises ValueError: if the output initialization limit is invalid.
     """
-    if (
-            isinstance(output_init_limit, bool)
-            or not isinstance(output_init_limit, (int, float))
-            or not math.isfinite(output_init_limit)
-            or output_init_limit <= 0
-    ):
-        raise ValueError("output_init_limit must be a positive finite number")
 
     observation = keras.Input(
         shape = (spec.observation_dim,), name = "observation"
