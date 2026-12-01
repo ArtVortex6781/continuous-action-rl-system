@@ -5,6 +5,11 @@ from typing import Any
 
 import numpy as np
 
+__all__ = [
+    "ReplayBatch",
+    "ReplayBuffer",
+]
+
 
 @dataclass(frozen = True, slots = True, eq = False)
 class ReplayBatch:

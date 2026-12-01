@@ -24,6 +24,8 @@ from rl_system.exceptions import (
 if TYPE_CHECKING:
     from rl_system.environment import EnvironmentSpec
 
+__all__ = ["TD3Agent"]
+
 
 class TD3Agent(OffPolicyAgent):
     """Off-policy TD3 agent owning its networks, optimizers and replay storage.

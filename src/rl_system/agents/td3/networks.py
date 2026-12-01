@@ -9,6 +9,12 @@ from rl_system.agents.td3.config import MLPConfig
 if TYPE_CHECKING:
     from rl_system.environment import EnvironmentSpec
 
+__all__ = [
+    "build_actor",
+    "build_critic",
+    "create_target_network",
+]
+
 
 def build_actor(
         spec: "EnvironmentSpec",

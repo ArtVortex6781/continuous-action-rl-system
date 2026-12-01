@@ -13,6 +13,8 @@ from rl_system.exceptions import InvalidConfigError, UnsupportedAlgorithmError
 if TYPE_CHECKING:
     from rl_system.environment import EnvironmentSpec
 
+__all__ = ["make_agent"]
+
 
 def make_agent(
         config: AlgorithmConfig,

@@ -16,6 +16,12 @@ from rl_system.exceptions import (
     UnsupportedSpaceError,
 )
 
+__all__ = [
+    "EnvironmentSpec",
+    "extract_environment_spec",
+    "make_environment",
+]
+
 
 def _copy_action_bound(value: np.ndarray, name: str, action_dim: int) -> np.ndarray:
     """Validate and copy a float32 vector of action bounds.

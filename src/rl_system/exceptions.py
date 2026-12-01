@@ -4,6 +4,26 @@ if TYPE_CHECKING:
     from rl_system.orchestrator import RunResult
     from rl_system.training import TrainingResult
 
+__all__ = [
+    "RLSystemError",
+    "ConfigurationError",
+    "InvalidConfigError",
+    "UnsupportedConfigError",
+    "UnsupportedSpaceError",
+    "UnsupportedAlgorithmError",
+    "EnvironmentSystemError",
+    "EnvironmentDependencyError",
+    "EnvironmentCreationError",
+    "AgentSystemError",
+    "AgentInputError",
+    "AgentUpdateError",
+    "AgentNumericalError",
+    "TrainingError",
+    "TrainingInterruptedError",
+    "OrchestratorError",
+    "RunFinalizationError",
+]
+
 
 class RLSystemError(Exception):
     """Базовое исключение RL-системы."""

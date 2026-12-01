@@ -11,6 +11,13 @@ from rl_system.agents.base import OffPolicyAgent
 from rl_system.config import TrainingConfig
 from rl_system.exceptions import TrainingError, TrainingInterruptedError
 
+__all__ = [
+    "EpisodeMetrics",
+    "UpdateMetrics",
+    "TrainingResult",
+    "Trainer",
+]
+
 
 class EpisodeMetrics(TypedDict):
     """Metrics for one completed or partial episode.

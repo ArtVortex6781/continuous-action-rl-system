@@ -4,6 +4,8 @@ from typing import Protocol
 
 import numpy as np
 
+__all__ = ["OffPolicyAgent"]
+
 
 class OffPolicyAgent(Protocol):
     """Operations used by a trainer without exposing agent internals."""

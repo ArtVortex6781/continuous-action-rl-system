@@ -4,6 +4,11 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+__all__ = [
+    "MLPConfig",
+    "TD3Config",
+]
+
 _PositiveInt = Annotated[int, Field(gt = 0)]
 _HiddenActivation = Literal["relu", "tanh", "elu", "swish"]
 
