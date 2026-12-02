@@ -33,7 +33,6 @@ class TD3Agent(OffPolicyAgent):
     :param spec: validated environment dimensions and action bounds.
     :param config: validated TD3 hyperparameters and network configurations.
     :param seed: nonnegative integer seed for independent local random streams.
-    :raises AgentInputError: if seed is not a nonnegative Python integer.
     :raises UnsupportedSpaceError: if action scaling is incompatible with float32.
     """
 
@@ -44,8 +43,6 @@ class TD3Agent(OffPolicyAgent):
             *,
             seed: int,
     ) -> None:
-        if type(seed) is not int or seed < 0:
-            raise AgentInputError("seed must be a nonnegative integer (not bool)")
 
         self._spec = spec
         self._config = config

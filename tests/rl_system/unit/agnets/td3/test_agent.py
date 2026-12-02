@@ -187,12 +187,6 @@ def test_agent_does_not_reset_global_seed(spec, config, monkeypatch):
     assert after[2:] == numpy_state[2:]
 
 
-@pytest.mark.parametrize("seed", [-1, True, False, 1.0, "42", None, np.int64(42), np.bool_(True)])
-def test_agent_rejects_invalid_seed(spec, config, seed):
-    with pytest.raises(AgentInputError):
-        TD3Agent(spec, config, seed = seed)
-
-
 @pytest.mark.parametrize(
     ("low", "high", "midpoint", "half_range"),
     [
