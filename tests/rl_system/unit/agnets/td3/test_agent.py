@@ -8,7 +8,7 @@ import pytest
 import tensorflow as tf
 
 from rl_system.agents.base import OffPolicyAgent
-from rl_system.agents.td3.agent import TD3Agent
+from rl_system.agents.td3.agent import TD3Agent, _handle_graph_errors
 from rl_system.agents.td3.config import MLPConfig, TD3Config
 from rl_system.agents.td3.replay_buffer import ReplayBuffer
 from rl_system.environment import EnvironmentSpec
@@ -36,6 +36,7 @@ def config() -> TD3Config:
         target_policy_noise_std = 0.2,
         target_noise_clip = 0.5,
         actor_output_init_limit = 0.003,
+        numerical_validation = "strict",
         actor = MLPConfig(hidden_units = [8, 8], hidden_activations = ["relu", "relu"]),
         critic = MLPConfig(hidden_units = [8, 8], hidden_activations = ["relu", "relu"]),
     )
@@ -244,6 +245,72 @@ def test_agent_exception_hierarchy(error):
     assert AgentSystemError.__bases__ == (RLSystemError,)
     assert isinstance(error("test"), RLSystemError)
     assert not isinstance(error("test"), UnsupportedSpaceError)
+
+
+@pytest.mark.parametrize("values", [[np.nan, 0.], [np.inf, 0.], [-np.inf, 0.], [np.nan, np.inf]])
+def test_graph_errors_translate_owned_runtime_numerical_check(values):
+    @_handle_graph_errors
+    @tf.function
+    def checked(value):
+        # Prevent a global eager-debug setting from silently bypassing graph execution.
+        assert not tf.executing_eagerly()
+        return TD3Agent._assert_finite(value, "Test numerical result")
+
+    finite = tf.constant([1., -2.], dtype = tf.float32)
+    np.testing.assert_array_equal(checked(finite).numpy(), finite.numpy())
+
+    with pytest.raises(AgentNumericalError, match = "Test numerical result") as error:
+        checked(tf.constant(values, dtype = tf.float32))
+
+    assert isinstance(error.value.__cause__, tf.errors.InvalidArgumentError)
+
+
+def test_graph_errors_preserve_unowned_runtime_numerical_check():
+    @_handle_graph_errors
+    @tf.function
+    def checked(value):
+        assert not tf.executing_eagerly()
+        return tf.debugging.assert_all_finite(value, "Foreign numerical check")
+
+    checked(tf.constant([1.], dtype = tf.float32))
+    with pytest.raises(tf.errors.InvalidArgumentError, match = "Foreign numerical check"):
+        checked(tf.constant([np.nan], dtype = tf.float32))
+
+
+def test_graph_errors_preserve_unrelated_runtime_error_with_marker():
+    @_handle_graph_errors
+    @tf.function
+    def checked(value):
+        assert not tf.executing_eagerly()
+        tf.debugging.assert_equal(
+            value, tf.zeros_like(value), message = "[TD3_NUMERICAL] unrelated assertion"
+        )
+        return value
+
+    checked(tf.constant([0.], dtype = tf.float32))
+    with pytest.raises(tf.errors.InvalidArgumentError, match = "unrelated assertion"):
+        checked(tf.constant([1.], dtype = tf.float32))
+
+
+def test_graph_errors_ignore_numerical_marker_in_traceback():
+    # A graph-definition traceback may quote code containing the complete
+    # numerical diagnostic without that check being the cause of the failure.
+    original = tf.errors.InvalidArgumentError(
+        None, None,
+        "Graph execution error:\n"
+        "  File \"agent.py\", line 1, in example\n"
+        "    message = '[TD3_NUMERICAL] Test result must be finite : Tensor had NaN values'\n"
+        "Incompatible shapes: [2] vs. [3]\n"
+        "[[{{node AddV2}}]]",
+    )
+
+    @_handle_graph_errors
+    def fail():
+        raise original
+
+    with pytest.raises(tf.errors.InvalidArgumentError) as error:
+        fail()
+    assert error.value is original
 
 
 def _set_actor_output(agent, normalized):
