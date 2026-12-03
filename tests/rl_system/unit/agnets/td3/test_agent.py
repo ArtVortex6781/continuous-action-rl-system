@@ -379,10 +379,14 @@ def test_select_action_exploration_matches_independent_rng(agent, config):
     target_state = agent._target_noise_rng.bit_generator.state
     buffer_state = agent._replay_buffer._rng.bit_generator.state
     before = _learning_state(agent)
-    for _ in range(3):
-        noise = reference.normal(0., config.exploration_noise_std, size = (2,))
-        expected = np.array([1., 3.]) + np.array([3., 2.]) * np.clip(noise, -1., 1.)
-        action = agent.select_action(np.zeros(3), explore = True)
+    for explore in (True, False, np.bool_(True), False, True):
+        if explore:
+            noise = reference.normal(0., config.exploration_noise_std, size = (2,))
+            expected = np.array([1., 3.]) + np.array([3., 2.]) * np.clip(noise, -1., 1.)
+        else:
+            expected = np.array([1., 3.])
+        action = agent.select_action(np.zeros(3), explore = explore)
+        assert agent._exploration_rng.bit_generator.state == reference.bit_generator.state
         assert action.dtype == np.float32
         assert action.shape == (2,)
         np.testing.assert_allclose(action, expected, atol = 1e-6, rtol = 0)
@@ -405,14 +409,48 @@ class _FixedNoise:
         return self.values.copy()
 
 
+@pytest.mark.parametrize("explore", [False, True])
+def test_select_action_graph_uses_current_observations_and_actor_weights(
+        agent, config, monkeypatch, explore
+):
+    # Construct one active path through the real ReLU Actor, with a tanh output.
+    weights = [np.zeros_like(weight) for weight in agent._actor.get_weights()]
+    weights[0][0, 0] = 1.
+    weights[2][0, 0] = 1.
+    weights[4][0, 0] = 0.5
+    agent._actor.set_weights(weights)
+    monkeypatch.setattr(
+        agent, "_exploration_rng",
+        _FixedNoise([[0.1, -0.1]], config.exploration_noise_std),
+    )
+    noise = np.array([0.1, -0.1]) if explore else np.zeros(2)
+
+    def assert_action(observation, output_weight):
+        normalized = np.array([np.tanh(observation[0] * output_weight), 0.])
+        expected = np.array([1., 3.]) + np.array([3., 2.]) * np.clip(
+            normalized + noise, -1., 1.
+        )
+        action = agent.select_action(observation, explore = explore)
+        np.testing.assert_allclose(action, expected, atol = 1e-6, rtol = 0)
+
+    assert_action(np.array([1., 0., 0.]), 0.5)
+    assert_action(np.array([2., 0., 0.]), 0.5)
+
+    # Keep the input shape and dtype, but change an already captured variable.
+    weights[4][0, 0] = 0.25
+    agent._actor.set_weights(weights)
+    assert_action(np.array([2., 0., 0.]), 0.25)
+
+
 def test_exploration_clips_normalized_action_before_scaling(agent, config, monkeypatch):
     _set_actor_output(agent, [0.5, -0.5])
     monkeypatch.setattr(agent, "_exploration_rng", _FixedNoise([[2., -2.]], config.exploration_noise_std))
     original_scale = agent._scale_action
 
     def checked_scale(action):
-        np.testing.assert_array_equal(action.numpy(), [[1., -1.]])
-        return original_scale(action)
+        check = tf.debugging.assert_equal(action, [[1., -1.]])
+        with tf.control_dependencies([check]):
+            return original_scale(action)
 
     monkeypatch.setattr(agent, "_scale_action", checked_scale)
     np.testing.assert_array_equal(agent.select_action(np.zeros(3), explore = True), [4., 1.])
@@ -458,8 +496,9 @@ def test_select_action_calls_actor_with_batched_float32_inference(agent, monkeyp
     def actor(observation, *, training):
         assert observation.dtype == tf.float32
         assert training is False
-        np.testing.assert_array_equal(observation.numpy(), [[1., 2., 3.]])
-        return tf.constant([[0., 0.]], dtype = tf.float32)
+        check = tf.debugging.assert_equal(observation, [[1., 2., 3.]])
+        with tf.control_dependencies([check]):
+            return tf.constant([[0., 0.]], dtype = tf.float32)
 
     monkeypatch.setattr(agent, "_actor", actor)
     np.testing.assert_array_equal(agent.select_action([1, 2, 3], explore = False), [1., 3.])
