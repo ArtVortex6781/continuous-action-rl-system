@@ -235,12 +235,11 @@ class TD3Agent(OffPolicyAgent):
         :return: scaled float32 action tensor of shape (1, action_dim).
         :raises AgentNumericalError: if action computation produces nonfinite values.
         """
-        normalized = self._actor(obs_batch, training = False)
+        normalized = self._assert_finite(
+            self._actor(obs_batch, training = False), "Actor output"
+        )
         if noise is not None:
-            noisy_action = self._assert_finite(normalized + noise, "Exploration action")
-            normalized = tf.clip_by_value(noisy_action, -1.0, 1.0)
-        else:
-            normalized = self._assert_finite(normalized, "Actor output")
+            normalized = tf.clip_by_value(normalized + noise, -1.0, 1.0)
 
         return self._scale_action(normalized)
 
@@ -292,31 +291,23 @@ class TD3Agent(OffPolicyAgent):
             next_obs: tf.Tensor,
             rewards: tf.Tensor,
             terminated: tf.Tensor,
+            noise: tf.Tensor,
     ) -> tf.Tensor:
         """Compute the shared, detached TD3 Bellman target for both Critics.
 
         :param next_obs: float32 next observations of shape (batch, observation_dim).
         :param rewards: float32 rewards of shape (batch, 1).
         :param terminated: float32 terminal flags (0 or 1) of shape (batch, 1).
+        :param noise: float32 target policy noise of shape (batch, action_dim).
         :return: detached float32 Bellman targets of shape (batch, 1).
-        :raises AgentNumericalError: if an internal result is nonfinite.
         """
-        action_shape = (next_obs.shape[0], self._spec.action_dim)
-        normalized = self._target_actor(next_obs, training = False)
-
-        with np.errstate(over = "ignore", invalid = "ignore"):
-            noise = self._target_noise_rng.normal(
-                loc = 0.0,
-                scale = self._config.target_policy_noise_std,
-                size = action_shape,
-            ).astype(np.float32)
-        noise = tf.convert_to_tensor(noise, dtype = tf.float32)
-        noise = self._assert_finite(noise, "Target policy noise")
+        normalized = self._assert_finite(
+            self._target_actor(next_obs, training = False), "Target Actor output"
+        )
 
         noise_clip = self._config.target_noise_clip
         noise = tf.clip_by_value(noise, -noise_clip, noise_clip)
-        noisy_action = self._assert_finite(normalized + noise, "Noisy target action")
-        normalized = tf.clip_by_value(noisy_action, -1.0, 1.0)
+        normalized = tf.clip_by_value(normalized + noise, -1.0, 1.0)
         target_action = self._scale_action(normalized)
 
         q1 = self._target_critic_1([next_obs, target_action], training = False)
@@ -343,15 +334,14 @@ class TD3Agent(OffPolicyAgent):
         :param actions: actual actions sampled from the replay buffer.
         :param target: detached Bellman targets of shape (batch, 1).
         :param name: Critic identifier for error messages.
-        :return: scalar MSE and gradients in trainable-variable order.
-        :raises AgentNumericalError: if the loss is nonfinite.
+        :return: checked scalar MSE and gradients in trainable-variable order.
         """
         with tf.GradientTape() as tape:
             q = critic([obs, actions], training = True)
             loss = tf.reduce_mean(tf.square(q - target))
-        self._assert_finite(loss, f"{name} loss")
+        checked_loss = self._assert_finite(loss, f"{name} loss")
         gradients = tape.gradient(loss, critic.trainable_variables)
-        return loss, gradients
+        return checked_loss, gradients
 
     def _validate_gradients(
             self,
@@ -406,6 +396,35 @@ class TD3Agent(OffPolicyAgent):
                 ))
         return checks
 
+    def _apply_optimizer_update(
+            self,
+            model: keras.Model,
+            optimizer: keras.optimizers.Optimizer,
+            gradients: list[tf.Tensor | None],
+            *,
+            name: str,
+    ) -> list[tf.Tensor]:
+        """Apply prevalidated gradients and expose completion dependencies.
+
+        :param model: main network to update.
+        :param optimizer: optimizer owning the corresponding update state.
+        :param gradients: prevalidated gradients in trainable-variable order.
+        :param name: network identifier for error messages.
+        :return: dependencies covering the update and any Strict state checks.
+        """
+        optimizer.apply_gradients(zip(gradients, model.trainable_variables, strict = True))
+
+        # Resource reads are ordered after writes to their respective variables
+        # by tf.function. Together they cover all model and Adam state, without
+        # relying on apply_gradients() returning a completion token.
+        completion = [
+            tf.convert_to_tensor(variable)
+            for variable in (*model.weights, *optimizer.variables)
+        ]
+        with tf.control_dependencies(completion):
+            checks = self._validate_optimization_state(model, optimizer, name = name)
+        return completion + checks
+
     def _update_critics(
             self,
             obs: tf.Tensor,
@@ -432,20 +451,51 @@ class TD3Agent(OffPolicyAgent):
             self._critic_2, obs, actions, target, name = "Critic 2"
         )
 
-        variables_1 = self._critic_1.trainable_variables
-        variables_2 = self._critic_2.trainable_variables
-        self._validate_gradients(gradients_1, variables_1, name = "Critic 1")
-        self._validate_gradients(gradients_2, variables_2, name = "Critic 2")
+        checks = [
+            target, loss_1, loss_2,
+            *self._validate_gradients(
+                gradients_1, self._critic_1.trainable_variables, name = "Critic 1"
+            ),
+            *self._validate_gradients(
+                gradients_2, self._critic_2.trainable_variables, name = "Critic 2"
+            ),
+        ]
+        with tf.control_dependencies(checks):
+            completion_1 = self._apply_optimizer_update(
+                self._critic_1, self._critic_1_optimizer, gradients_1, name = "Critic 1"
+            )
+        with tf.control_dependencies(completion_1):
+            completion_2 = self._apply_optimizer_update(
+                self._critic_2, self._critic_2_optimizer, gradients_2, name = "Critic 2"
+            )
+        with tf.control_dependencies(completion_2):
+            return tf.identity(loss_1), tf.identity(loss_2)
 
-        self._critic_1_optimizer.apply_gradients(zip(gradients_1, variables_1, strict = True))
-        self._validate_optimization_state(
-            self._critic_1, self._critic_1_optimizer, name = "Critic 1"
-        )
-        self._critic_2_optimizer.apply_gradients(zip(gradients_2, variables_2, strict = True))
-        self._validate_optimization_state(
-            self._critic_2, self._critic_2_optimizer, name = "Critic 2"
-        )
-        return loss_1, loss_2
+    @_handle_graph_errors
+    @tf.function
+    def _train_critics(
+            self,
+            obs: tf.Tensor,
+            actions: tf.Tensor,
+            rewards: tf.Tensor,
+            next_obs: tf.Tensor,
+            terminated: tf.Tensor,
+            noise: tf.Tensor,
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        """Compute the Bellman target and complete both Critic updates.
+
+        :param obs: float32 observations of shape (batch, observation_dim).
+        :param actions: float32 actual actions of shape (batch, action_dim).
+        :param rewards: float32 rewards of shape (batch, 1).
+        :param next_obs: float32 next observations of shape (batch, observation_dim).
+        :param terminated: float32 terminal flags of shape (batch, 1).
+        :param noise: float32 target policy noise of shape (batch, action_dim).
+        :return: scalar Critic losses after successful completion of both updates.
+        :raises AgentUpdateError: if a required gradient is missing.
+        :raises AgentNumericalError: if a numerical check fails.
+        """
+        target = self._compute_bellman_target(next_obs, rewards, terminated, noise)
+        return self._update_critics(obs, actions, target)
 
     def _update_actor(self, obs: tf.Tensor) -> tf.Tensor:
         """Update the main Actor using the first main Critic.
@@ -517,8 +567,14 @@ class TD3Agent(OffPolicyAgent):
         next_obs = tf.convert_to_tensor(batch.next_obs, dtype = tf.float32)
         terminated = tf.convert_to_tensor(batch.terminated, dtype = tf.float32)
 
-        target = self._compute_bellman_target(next_obs, rewards, terminated)
-        loss_1, loss_2 = self._update_critics(obs, actions, target)
+        noise_array = self._target_noise_rng.normal(
+            loc = 0.0,
+            scale = self._config.target_policy_noise_std,
+            size = (self._config.batch_size, self._spec.action_dim),
+        ).astype(np.float32)
+        noise = tf.convert_to_tensor(noise_array, dtype = tf.float32)
+
+        loss_1, loss_2 = self._train_critics(obs, actions, rewards, next_obs, terminated, noise)
         self._update_count += 1
 
         metrics = {
