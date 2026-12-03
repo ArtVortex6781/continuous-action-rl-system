@@ -300,7 +300,7 @@ def test_basic_skips_post_adam_validation(agent, batch, monkeypatch, component):
     assert int(agent._critic_2_optimizer.iterations.numpy()) == 1
 
 
-def test_critic_graph_strict_and_basic_match_on_finite_data(agent, batch):
+def test_training_graphs_strict_and_basic_match_on_finite_data(agent, batch):
     keras.utils.set_random_seed(42)
     basic = TD3Agent(agent._spec, agent._config.model_copy(update = {"numerical_validation": "basic"}), seed = 42)
     obs, actions, rewards = batch
@@ -312,7 +312,10 @@ def test_critic_graph_strict_and_basic_match_on_finite_data(agent, batch):
         basic_losses = basic._train_critics(*args)
         np.testing.assert_allclose([x.numpy() for x in strict_losses],
                                    [x.numpy() for x in basic_losses], rtol = 1e-6, atol = 1e-7)
-        for left, right in zip(_main_critic_state(agent), _main_critic_state(basic), strict = True):
+        strict_policy = agent._train_policy(obs)
+        basic_policy = basic._train_policy(obs)
+        np.testing.assert_allclose(strict_policy.numpy(), basic_policy.numpy(), rtol = 1e-6, atol = 1e-7)
+        for left, right in zip(_learning_state(agent), _learning_state(basic), strict = True):
             np.testing.assert_allclose(left.numpy(), right.numpy(), rtol = 1e-6, atol = 1e-7)
 
 
@@ -405,20 +408,51 @@ def test_actor_loss_and_gradient_through_scaling(agent, batch, monkeypatch):
     assert agent._update_count == 0
 
 
-def test_actor_uses_current_critic_after_critic_update(agent, batch):
-    obs, actions, target = batch
+def test_policy_graph_uses_current_observations_and_weights(agent, batch):
+    obs, _, _ = batch
     _constant_output(agent._actor, 0.)
-    _constant_output(agent._critic_1, 2.)
+    # Real Critic with Q = obs[0] + action[0] through positive ReLU units.
+    weights = [np.zeros_like(w) for w in agent._critic_1.get_weights()]
+    weights[0][0, 0] = 1.
+    weights[0][3, 0] = 1.
+    weights[2][0, 0] = 1.
+    weights[4][0, 0] = 1.
+    agent._critic_1.set_weights(weights)
     _constant_output(agent._critic_2, -1.)
-    old_q = agent._critic_1([obs, agent._scale_action(agent._actor(obs))], training = False)
+
+    def check_policy(observations, step):
+        expected = -float(tf.reduce_mean(agent._critic_1(
+            [observations, agent._scale_action(agent._actor(observations, training = False))],
+            training = False)).numpy())
+        critic_state = _main_critic_state(agent)
+        critics_before = _snapshot(critic_state)
+        actor_before = _snapshot(agent._actor.weights)
+        pairs = [(agent._actor, agent._target_actor),
+                 (agent._critic_1, agent._target_critic_1),
+                 (agent._critic_2, agent._target_critic_2)]
+        targets_before = [_snapshot(target.weights) for _, target in pairs]
+        loss = agent._train_policy(observations)
+        assert loss.shape == ()
+        assert float(loss.numpy()) == pytest.approx(expected, rel = 1e-6, abs = 1e-6)
+        assert int(agent._actor_optimizer.iterations.numpy()) == step
+        assert any(not np.array_equal(v.numpy(), old) for v, old in
+                   zip(agent._actor.weights, actor_before, strict = True))
+        _unchanged(critic_state, critics_before)
+        # The target Actor must use weights AFTER Adam, not its old weights.
+        tau = agent._config.tau
+        for (source, target), old in zip(pairs, targets_before, strict = True):
+            for source_weight, target_weight, previous in zip(source.weights, target.weights, old, strict = True):
+                np.testing.assert_allclose(target_weight.numpy(),
+                                           (1. - tau) * previous + tau * source_weight.numpy(),
+                                           rtol = 1e-6, atol = 1e-7)
+        assert agent._update_count == 0
+
+    check_policy(obs, 1)
+    check_policy(obs + 0.5, 2)
+    # Execute a real Critic update after policy tracing, then reuse the policy graph.
     _critic_graph(agent, batch)
-    new_q = agent._critic_1([obs, agent._scale_action(agent._actor(obs))], training = False)
-    assert not np.array_equal(old_q.numpy(), new_q.numpy())
-    state = _main_critic_state(agent)
-    before = _snapshot(state)
-    loss = agent._update_actor(obs)
-    assert float(loss.numpy()) == pytest.approx(-float(tf.reduce_mean(new_q).numpy()))
-    _unchanged(state, before)
+    agent._actor.weights[-1].assign_add(tf.constant([0.25, -0.25]))
+    check_policy(obs + 0.5, 3)
 
 
 def test_scaling_clips_and_preserves_interior_gradient(agent):
@@ -431,28 +465,55 @@ def test_scaling_clips_and_preserves_interior_gradient(agent):
                                [[0., 0.], [3., 2.], [0., 0.]])
 
 
+@pytest.mark.parametrize("mode", ["strict", "basic"])
 @pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
 @pytest.mark.parametrize("point", ["output", "loss"])
-def test_actor_nonfinite_forward_prevents_update(agent, batch, monkeypatch, point, value):
+def test_actor_nonfinite_forward_prevents_update(agent, batch, monkeypatch, point, value, mode):
+    monkeypatch.setattr(agent, "_config", agent._config.model_copy(update = {"numerical_validation": mode}))
     obs, _, _ = batch
-    state = [*agent._actor.weights, *agent._actor_optimizer.variables]
+    state = _learning_state(agent)
     before = _snapshot(state)
+
+    # Inject a bad forward value with a finite derivative. Otherwise a disconnected
+    # Actor could fail at tracing (missing gradient), never exercising CheckNumerics.
+    @tf.custom_gradient
+    def nonfinite_forward(tensor):
+        return tf.fill(tf.shape(tensor), tf.constant(value, tf.float32)), lambda dy: dy
+
     if point == "output":
-        monkeypatch.setattr(agent, "_actor", lambda *a, **k: tf.fill((4, 2), tf.constant(value, tf.float32)))
+        original = agent._actor.call
+
+        def actor(inputs, training = None, **kwargs):
+            return nonfinite_forward(original(inputs, training = training, **kwargs))
+
+        monkeypatch.setattr(agent._actor, "call", actor)
+
+        def critic(inputs, *, training, **kwargs):
+            # Keep Q finite so only the Actor output check can reject the update.
+            actions = inputs[1]
+            safe = tf.where(tf.math.is_finite(actions), actions, tf.zeros_like(actions))
+            return tf.reduce_sum(safe, axis = 1, keepdims = True)
     else:
-        monkeypatch.setattr(agent, "_critic_1", lambda *a, **k: tf.fill((4, 1), tf.constant(value, tf.float32)))
-    with pytest.raises(AgentNumericalError, match = f"Actor {point}"):
-        agent._update_actor(obs)
+        def critic(inputs, *, training, **kwargs):
+            return nonfinite_forward(tf.reduce_sum(inputs[1], axis = 1, keepdims = True))
+
+    # Preserve the real Critic model and its weights for the policy graph.
+    monkeypatch.setattr(agent._critic_1, "call", critic)
+    with pytest.raises(AgentNumericalError, match = f"Actor {point}") as error:
+        agent._train_policy(obs)
+    assert isinstance(error.value.__cause__, tf.errors.InvalidArgumentError)
     _unchanged(state, before)
 
 
+@pytest.mark.parametrize("mode", ["strict", "basic"])
 @pytest.mark.parametrize("value", [None, np.nan, np.inf, -np.inf])
-def test_actor_invalid_gradient_prevents_update(agent, batch, monkeypatch, value):
+def test_actor_invalid_gradient_prevents_update(agent, batch, monkeypatch, value, mode):
+    monkeypatch.setattr(agent, "_config", agent._config.model_copy(update = {"numerical_validation": mode}))
     obs, _, _ = batch
-    state = [*agent._actor.weights, *agent._actor_optimizer.variables]
+    state = _learning_state(agent)
     before = _snapshot(state)
     if value is None:
-        def critic(inputs, *, training):
+        def critic(inputs, *, training, **kwargs):
             return tf.stop_gradient(tf.reduce_sum(inputs[1], axis = 1, keepdims = True))
     else:
         @tf.custom_gradient
@@ -462,13 +523,15 @@ def test_actor_invalid_gradient_prevents_update(agent, batch, monkeypatch, value
 
             return tf.reduce_sum(actions, axis = 1, keepdims = True), backward
 
-        def critic(inputs, *, training):
+        def critic(inputs, *, training, **kwargs):
             return bad_gradient(inputs[1])
 
-    monkeypatch.setattr(agent, "_critic_1", critic)
+    monkeypatch.setattr(agent._critic_1, "call", critic)
     error = AgentUpdateError if value is None else AgentNumericalError
-    with pytest.raises(error, match = "Actor"):
-        agent._update_actor(obs)
+    with pytest.raises(error, match = "Actor gradient") as caught:
+        agent._train_policy(obs)
+    if value is not None:
+        assert isinstance(caught.value.__cause__, tf.errors.InvalidArgumentError)
     _unchanged(state, before)
 
 
@@ -477,21 +540,52 @@ def test_actor_nonfinite_post_update_state_is_fatal(agent, batch, monkeypatch, c
     obs, _, _ = batch
     optimizer = agent._actor_optimizer
     original = optimizer.apply_gradients
-    untouched = [*_main_critic_state(agent), *agent._target_actor.weights,
-                 *agent._target_critic_1.weights, *agent._target_critic_2.weights]
+    untouched = [*_main_critic_state(agent), *_target_state(agent)]
     before = _snapshot(untouched)
+    variable = agent._actor.weights[-1] if component == "weight" else optimizer.variables[-1]
 
     def apply(pairs):
         result = original(pairs)
-        variable = agent._actor.weights[-1] if component == "weight" else optimizer.variables[-1]
         variable.assign(tf.fill(variable.shape, tf.constant(np.inf, tf.float32)))
         return result
 
     monkeypatch.setattr(optimizer, "apply_gradients", apply)
-    with pytest.raises(AgentNumericalError, match = "Actor"):
-        agent._update_actor(obs)
+    label = "weight" if component == "weight" else "Adam state"
+    with pytest.raises(AgentNumericalError, match = f"Actor {label}") as error:
+        agent._train_policy(obs)
+    assert isinstance(error.value.__cause__, tf.errors.InvalidArgumentError)
     assert int(optimizer.iterations.numpy()) == 1
+    assert np.all(np.isinf(variable.numpy()))
     _unchanged(untouched, before)
+
+
+def test_policy_basic_skips_post_adam_validation(agent, batch, monkeypatch):
+    monkeypatch.setattr(agent, "_config", agent._config.model_copy(update = {"numerical_validation": "basic"}))
+    obs, _, _ = batch
+    _constant_output(agent._actor, 0.)
+    _constant_output(agent._critic_1, 2.)
+    optimizer = agent._actor_optimizer
+    original = optimizer.apply_gradients
+    variable = optimizer.variables[-1]
+    targets_before = _snapshot(_target_state(agent))
+    critic_before = _snapshot(_main_critic_state(agent))
+
+    def apply(pairs):
+        result = original(pairs)
+        variable.assign(tf.fill(variable.shape, tf.constant(np.inf, tf.float32)))
+        return result
+
+    monkeypatch.setattr(optimizer, "apply_gradients", apply)
+    loss = agent._train_policy(obs)
+    assert float(loss.numpy()) == pytest.approx(-2.)
+    assert int(optimizer.iterations.numpy()) == 1
+    assert np.all(np.isinf(variable.numpy()))
+    _unchanged(_main_critic_state(agent), critic_before)
+    sources = [*agent._actor.weights, *agent._critic_1.weights, *agent._critic_2.weights]
+    tau = agent._config.tau
+    for source, target, previous in zip(sources, _target_state(agent), targets_before, strict = True):
+        np.testing.assert_allclose(target.numpy(), (1. - tau) * previous + tau * source.numpy(),
+                                   rtol = 1e-6, atol = 1e-7)
 
 
 @pytest.mark.parametrize("tau", [1e-6, 0.005, 0.25, 1.])
@@ -578,6 +672,7 @@ def test_update_not_ready_is_noop(agent, monkeypatch, count):
 
     monkeypatch.setattr(agent._replay_buffer, 'sample', unexpected)
     monkeypatch.setattr(agent, '_train_critics', unexpected)
+    monkeypatch.setattr(agent, '_train_policy', unexpected)
     for _ in range(2):
         assert agent.update() is None
     assert agent._update_count == 0
@@ -595,8 +690,7 @@ def test_update_schedule_and_metrics(agent, monkeypatch, delay):
         _constant_output(model, 0.)
     original_sample = agent._replay_buffer.sample
     original_critics = agent._train_critics
-    original_actor = agent._update_actor
-    original_targets = agent._update_target_networks
+    original_policy = agent._train_policy
     reference_noise = np.random.default_rng(np.random.SeedSequence(42).spawn(3)[2])
     calls = []
     captured = {}
@@ -624,24 +718,20 @@ def test_update_schedule_and_metrics(agent, monkeypatch, delay):
                               'critic_2_loss': float(losses[1].numpy())}
         return losses
 
-    def actor(obs):
-        calls.append('actor')
+    def policy(obs):
+        calls.append('policy')
         assert obs is captured['obs']
         assert agent._update_count == step
         assert int(agent._critic_1_optimizer.iterations.numpy()) == step
-        loss = original_actor(obs)
+        assert int(agent._critic_2_optimizer.iterations.numpy()) == step
+        loss = original_policy(obs)
+        assert int(agent._actor_optimizer.iterations.numpy()) == step // delay
         captured['losses']['actor_loss'] = float(loss.numpy())
         return loss
 
-    def targets():
-        calls.append('targets')
-        assert int(agent._actor_optimizer.iterations.numpy()) == step // delay
-        original_targets()
-
     monkeypatch.setattr(agent._replay_buffer, 'sample', sample)
     monkeypatch.setattr(agent, '_train_critics', critics)
-    monkeypatch.setattr(agent, '_update_actor', actor)
-    monkeypatch.setattr(agent, '_update_target_networks', targets)
+    monkeypatch.setattr(agent, '_train_policy', policy)
     replay_before = _replay_state(agent)
     exploration_before = agent._exploration_rng.bit_generator.state
     for step in range(1, 5):
@@ -650,7 +740,7 @@ def test_update_schedule_and_metrics(agent, monkeypatch, delay):
         targets_before = _snapshot(_target_state(agent))
         metrics = agent.update()
         due = step % delay == 0
-        assert calls == ['sample', 'critics'] + (['actor', 'targets'] if due else [])
+        assert calls == ['sample', 'critics'] + (['policy'] if due else [])
         assert metrics == captured['losses']
         assert set(metrics) == {'critic_1_loss', 'critic_2_loss'} | ({'actor_loss'} if due else set())
         assert all(type(v) is float and np.isfinite(v) for v in metrics.values())
@@ -699,23 +789,13 @@ def test_update_samples_and_draws_noise_once(agent):
         assert agent._exploration_rng.bit_generator.state == exploration_before
 
 
-@pytest.mark.parametrize('stage', ['target', 'critic_1', 'critic_2', 'actor', 'targets'])
+@pytest.mark.parametrize('stage', ['target', 'critic_1', 'critic_2', 'actor'])
 def test_update_failure_is_fatal_and_preserves_completed_work(agent, monkeypatch, stage):
     monkeypatch.setattr(agent, '_config', agent._config.model_copy(update = {'policy_delay': 1}))
     _fill_replay(agent)
-    error = AgentNumericalError('injected numerical failure')
-    targets_before = _snapshot(_target_state(agent))
-    actor_before = _snapshot(_actor_state(agent))
-    critics_before = _snapshot(_main_critic_state(agent))
-
-    def fail(*args, **kwargs):
-        raise error
-
     if stage == 'target':
         _constant_output(agent._target_critic_1, np.inf)
-        # The target network was deliberately corrupted before the call.
-        targets_before = _snapshot(_target_state(agent))
-    elif stage in ('critic_1', 'critic_2'):
+    else:
         # Inject a runtime state failure after Adam, not a tracing-time exception.
         optimizer = getattr(agent, f'_{stage}_optimizer')
         original = optimizer.apply_gradients
@@ -727,25 +807,22 @@ def test_update_failure_is_fatal_and_preserves_completed_work(agent, monkeypatch
             return result
 
         monkeypatch.setattr(optimizer, 'apply_gradients', apply)
-    elif stage == 'actor':
-        monkeypatch.setattr(agent, '_update_actor', fail)
-    else:
-        monkeypatch.setattr(agent, '_update_target_networks', fail)
+    targets_before = _snapshot(_target_state(agent))
+    actor_before = _snapshot(_actor_state(agent))
+    critics_before = _snapshot(_main_critic_state(agent))
 
     with pytest.raises(AgentNumericalError) as caught:
         agent.update()
-    if stage in ('actor', 'targets'):
-        assert caught.value is error
-    else:
-        assert isinstance(caught.value.__cause__, tf.errors.InvalidArgumentError)
-        label = 'Target Critic 1 output' if stage == 'target' else f'Critic {stage[-1]} Adam state'
-        assert label in str(caught.value)
-    assert agent._update_count == int(stage in ('actor', 'targets'))
+    assert isinstance(caught.value.__cause__, tf.errors.InvalidArgumentError)
+    label = ('Target Critic 1 output' if stage == 'target' else
+             'Actor Adam state' if stage == 'actor' else f'Critic {stage[-1]} Adam state')
+    assert label in str(caught.value)
+    assert agent._update_count == int(stage == 'actor')
     assert int(agent._critic_1_optimizer.iterations.numpy()) == int(stage != 'target')
-    assert int(agent._critic_2_optimizer.iterations.numpy()) == int(stage in ('critic_2', 'actor', 'targets'))
-    assert int(agent._actor_optimizer.iterations.numpy()) == int(stage == 'targets')
+    assert int(agent._critic_2_optimizer.iterations.numpy()) == int(stage in ('critic_2', 'actor'))
+    assert int(agent._actor_optimizer.iterations.numpy()) == int(stage == 'actor')
     _unchanged(_target_state(agent), targets_before)
-    if stage != 'targets':
+    if stage != 'actor':
         _unchanged(_actor_state(agent), actor_before)
     if stage == 'target':
         _unchanged(_main_critic_state(agent), critics_before)
