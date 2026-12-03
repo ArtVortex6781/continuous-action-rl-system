@@ -34,6 +34,7 @@ def params() -> dict:
         "target_policy_noise_std": 0.2,
         "target_noise_clip": 0.5,
         "actor_output_init_limit": 0.003,
+        "numerical_validation": "basic",
         "actor": {"hidden_units": [8, 4], "hidden_activations": ["relu", "tanh"]},
         "critic": {"hidden_units": [16], "hidden_activations": ["elu"]},
     }

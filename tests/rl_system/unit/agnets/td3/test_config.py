@@ -22,7 +22,9 @@ FLOAT_FIELDS = (
     "target_noise_clip",
     "actor_output_init_limit",
 )
-REQUIRED_TD3_FIELDS = (*INTEGER_FIELDS, *FLOAT_FIELDS, "actor", "critic")
+REQUIRED_TD3_FIELDS = (
+    *INTEGER_FIELDS, *FLOAT_FIELDS, "numerical_validation", "actor", "critic"
+)
 
 
 def _valid_td3_params() -> dict:
@@ -39,6 +41,7 @@ def _valid_td3_params() -> dict:
         "target_policy_noise_std": 0.2,
         "target_noise_clip": 0.5,
         "actor_output_init_limit": 0.003,
+        "numerical_validation": "basic",
         "actor": {
             "hidden_units": [512, 256],
             "hidden_activations": ["relu", "relu"],
@@ -150,8 +153,13 @@ def test_mlp_has_no_field_defaults():
     assert all(field.is_required() for field in MLPConfig.model_fields.values())
 
 
-def test_td3_accepts_all_required_fields_and_nested_mlp_configs():
-    config = TD3Config.model_validate(_valid_td3_params())
+@pytest.mark.parametrize("numerical_validation", ["strict", "basic"])
+def test_td3_accepts_all_required_fields_and_nested_mlp_configs(
+        numerical_validation,
+):
+    params = _valid_td3_params()
+    params["numerical_validation"] = numerical_validation
+    config = TD3Config.model_validate(params)
 
     assert config.replay_capacity == 100_000
     assert config.batch_size == 256
@@ -164,6 +172,7 @@ def test_td3_accepts_all_required_fields_and_nested_mlp_configs():
     assert config.target_policy_noise_std == 0.2
     assert config.target_noise_clip == 0.5
     assert config.actor_output_init_limit == 0.003
+    assert config.numerical_validation == numerical_validation
     assert isinstance(config.actor, MLPConfig)
     assert isinstance(config.critic, MLPConfig)
     assert config.actor.hidden_units == (512, 256)
@@ -181,6 +190,14 @@ def test_td3_requires_every_specialized_field(missing):
 def test_td3_has_no_field_defaults():
     assert set(TD3Config.model_fields) == set(REQUIRED_TD3_FIELDS)
     assert all(field.is_required() for field in TD3Config.model_fields.values())
+
+
+@pytest.mark.parametrize("bad_value", ["off", "STRICT", "", None, True, 1])
+def test_td3_rejects_invalid_numerical_validation(bad_value):
+    params = _valid_td3_params()
+    params["numerical_validation"] = bad_value
+    with pytest.raises(ValidationError, match = "numerical_validation"):
+        TD3Config.model_validate(params)
 
 
 @pytest.mark.parametrize("field", INTEGER_FIELDS)
