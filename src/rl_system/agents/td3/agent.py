@@ -1,5 +1,8 @@
 """TD3 agent and its owned learning components."""
 
+import re
+from collections.abc import Callable
+from functools import wraps
 from typing import TYPE_CHECKING
 
 import keras
@@ -26,13 +29,47 @@ if TYPE_CHECKING:
 
 __all__ = ["TD3Agent"]
 
+_NUMERICAL_MARKER = "[TD3_NUMERICAL]"
+_NUMERICAL_ERROR_PATTERN = re.compile(
+    rf"^[ \t]*(?:\{{\{{function_node [^\r\n]*?\}}\}}[ \t]*)?"
+    rf"{re.escape(_NUMERICAL_MARKER)} (?P<name>[^\r\n]+?) must be finite"
+    r"[ \t]*:[ \t]*Tensor had (?:Inf and NaN|Inf|NaN) values"
+    r"(?=[ \t]*(?:$|\r|\[Op:|\[\[))",
+    re.MULTILINE,
+)
+
+
+def _handle_graph_errors[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Translate only TD3-owned CheckNumerics failures at a Python boundary.
+
+    :param function: callable whose TensorFlow execution errors are handled.
+    :return: wrapped callable preserving its arguments and result.
+    :raises AgentNumericalError: if an owned numerical check fails.
+    """
+
+    @wraps(function)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return function(*args, **kwargs)
+        except tf.errors.InvalidArgumentError as exc:
+            # Match the actual CheckNumerics diagnostic line, not a marker
+            # appearing in the embedded graph-definition traceback.
+            match = _NUMERICAL_ERROR_PATTERN.search(exc.message)
+            if match is None:
+                raise
+            raise AgentNumericalError(
+                f"Nonfinite values in {match.group('name')}"
+            ) from exc
+
+    return wrapped
+
 
 class TD3Agent(OffPolicyAgent):
     """Off-policy TD3 agent owning its networks, optimizers and replay storage.
 
     :param spec: validated environment dimensions and action bounds.
     :param config: validated TD3 hyperparameters and network configurations.
-    :param seed: nonnegative integer seed for independent local random streams.
+    :param seed: validated run seed for independent local random streams.
     :raises UnsupportedSpaceError: if action scaling is incompatible with float32.
     """
 
@@ -43,7 +80,6 @@ class TD3Agent(OffPolicyAgent):
             *,
             seed: int,
     ) -> None:
-
         self._spec = spec
         self._config = config
         self._initialize_action_scaling()
@@ -130,18 +166,17 @@ class TD3Agent(OffPolicyAgent):
         )
 
     @staticmethod
+    @_handle_graph_errors  # Temporary eager boundary until graph migration is complete.
     def _assert_finite(value: tf.Tensor, name: str) -> tf.Tensor:
-        """Reject nonfinite internal computation results.
+        """Create a marked numerical check and return its checked tensor.
 
         :param value: tensor to check.
         :param name: operation or value name used in the error message.
-        :return: checked tensor.
-        :raises AgentNumericalError: if the tensor contains NaN or infinity.
+        :return: checked tensor, also usable as a control dependency.
         """
-        try:
-            return tf.debugging.assert_all_finite(value, f"{name} must be finite")
-        except tf.errors.InvalidArgumentError as exc:
-            raise AgentNumericalError(f"Nonfinite values in {name}") from exc
+        return tf.debugging.assert_all_finite(
+            value, f"{_NUMERICAL_MARKER} {name} must be finite"
+        )
 
     def select_action(
             self, observation: np.ndarray, *, explore: bool
@@ -305,21 +340,23 @@ class TD3Agent(OffPolicyAgent):
             variables: list[keras.Variable],
             *,
             name: str,
-    ) -> None:
+    ) -> list[tf.Tensor]:
         """Check gradient presence and finiteness before an optimizer update.
 
         :param gradients: gradients in trainable-variable order.
         :param variables: corresponding trainable variables.
         :param name: network identifier for error messages.
+        :return: checked tensors for control dependencies.
         :raises AgentUpdateError: if a gradient is missing.
         :raises ValueError: if gradient and variable counts do not match.
-        :raises AgentNumericalError: if a gradient is nonfinite.
         """
+        checks = []
         for gradient, variable in zip(gradients, variables, strict = True):
             label = f"{name} gradient for {variable.path}"
             if gradient is None:
                 raise AgentUpdateError(f"Missing {label}")
-            self._assert_finite(gradient, label)
+            checks.append(self._assert_finite(gradient, label))
+        return checks
 
     def _validate_optimization_state(
             self,
@@ -327,21 +364,28 @@ class TD3Agent(OffPolicyAgent):
             optimizer: keras.optimizers.Optimizer,
             *,
             name: str,
-    ) -> None:
-        """Check model weights and floating-point optimizer state after an update.
+    ) -> list[tf.Tensor]:
+        """Check post-update model and floating-point Adam state in Strict mode.
 
         :param model: updated main network.
         :param optimizer: optimizer owning the corresponding update state.
         :param name: network identifier for error messages.
-        :raises AgentNumericalError: if a checked variable is nonfinite.
+        :return: checked tensors for control dependencies; empty in Basic mode.
         """
+        if self._config.numerical_validation == "basic":
+            return []
+
+        checks = []
         for variable in model.weights:
-            self._assert_finite(tf.convert_to_tensor(variable), f"{name} weight {variable.path}")
+            checks.append(self._assert_finite(
+                tf.convert_to_tensor(variable), f"{name} weight {variable.path}"
+            ))
         for variable in optimizer.variables:
             if tf.as_dtype(variable.dtype).is_floating:
-                self._assert_finite(
+                checks.append(self._assert_finite(
                     tf.convert_to_tensor(variable), f"{name} Adam state {variable.path}"
-                )
+                ))
+        return checks
 
     def _update_critics(
             self,
@@ -352,7 +396,8 @@ class TD3Agent(OffPolicyAgent):
         """Update both main Critics against the same Bellman target.
 
         Both losses and gradient sets are checked before either Adam is applied.
-        A failed post-update check is fatal; optimizer changes are not rolled back.
+        In Strict mode a failed post-update check is fatal; optimizer changes
+        are not rolled back.
 
         :param obs: batch of observations.
         :param actions: actual actions sampled from the replay buffer.
