@@ -166,7 +166,6 @@ class TD3Agent(OffPolicyAgent):
         )
 
     @staticmethod
-    @_handle_graph_errors  # Temporary eager boundary until graph migration is complete.
     def _assert_finite(value: tf.Tensor, name: str) -> tf.Tensor:
         """Create a marked numerical check and return its checked tensor.
 
@@ -442,7 +441,6 @@ class TD3Agent(OffPolicyAgent):
         :param target: detached Bellman targets.
         :return: the two scalar losses used for optimization, in Critic order.
         :raises AgentUpdateError: if a gradient is missing.
-        :raises AgentNumericalError: if a loss, gradient or updated state is nonfinite.
         """
         loss_1, gradients_1 = self._compute_critic_gradients(
             self._critic_1, obs, actions, target, name = "Critic 1"
@@ -501,27 +499,31 @@ class TD3Agent(OffPolicyAgent):
         """Update the main Actor using the first main Critic.
 
         :param obs: observations from the same batch used for Critic updates.
-        :return: scalar Actor loss used for optimization.
-        :raises AgentUpdateError: if a gradient is missing.
-        :raises AgentNumericalError: if an internal result or updated state
-            is nonfinite.
+        :return: checked scalar Actor loss after the update and any Strict checks.
+        :raises AgentUpdateError: if a required gradient is missing.
         """
         with tf.GradientTape() as tape:
             normalized = self._actor(obs, training = True)
-            self._assert_finite(normalized, "Actor output")
             actions = self._scale_action(normalized)
             q = self._critic_1([obs, actions], training = False)
             loss = -tf.reduce_mean(q)
-        self._assert_finite(loss, "Actor loss")
 
+        # Keep CheckNumerics outside the differentiable path, but require
+        # both forward checks and all gradient checks before Adam can run.
+        checked_output = self._assert_finite(normalized, "Actor output")
+        checked_loss = self._assert_finite(loss, "Actor loss")
         variables = self._actor.trainable_variables
         gradients = tape.gradient(loss, variables)
-        self._validate_gradients(gradients, variables, name = "Actor")
-        self._actor_optimizer.apply_gradients(zip(gradients, variables, strict = True))
-        self._validate_optimization_state(
-            self._actor, self._actor_optimizer, name = "Actor"
-        )
-        return loss
+        checks = [
+            checked_output, checked_loss,
+            *self._validate_gradients(gradients, variables, name = "Actor"),
+        ]
+        with tf.control_dependencies(checks):
+            completion = self._apply_optimizer_update(
+                self._actor, self._actor_optimizer, gradients, name = "Actor"
+            )
+        with tf.control_dependencies(completion):
+            return tf.identity(checked_loss)
 
     def _soft_update(
             self,
@@ -542,6 +544,22 @@ class TD3Agent(OffPolicyAgent):
         self._soft_update(self._actor, self._target_actor)
         self._soft_update(self._critic_1, self._target_critic_1)
         self._soft_update(self._critic_2, self._target_critic_2)
+
+    @_handle_graph_errors
+    @tf.function
+    def _train_policy(self, obs: tf.Tensor) -> tf.Tensor:
+        """Complete the delayed Actor update followed by all target updates.
+
+        :param obs: observations from the same batch used for Critic updates.
+        :return: scalar Actor loss after successful completion of the policy update.
+        :raises AgentUpdateError: if a required gradient is missing.
+        :raises AgentNumericalError: if a numerical check fails.
+        """
+        loss = self._update_actor(obs)
+        with tf.control_dependencies([loss]):
+            self._update_target_networks()
+        # tf.function orders its stateful target assignments before returning.
+        return loss
 
     def update(self) -> dict[str, float] | None:
         """Perform a TD3 update if sufficient experience is available.
@@ -582,8 +600,7 @@ class TD3Agent(OffPolicyAgent):
             "critic_2_loss": float(loss_2.numpy()),
         }
         if self._update_count % self._config.policy_delay == 0:
-            actor_loss = self._update_actor(obs)
-            self._update_target_networks()
+            actor_loss = self._train_policy(obs)
             metrics["actor_loss"] = float(actor_loss.numpy())
 
         return metrics
