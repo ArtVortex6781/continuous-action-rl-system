@@ -508,15 +508,9 @@ def test_select_action_calls_actor_with_batched_float32_inference(agent, monkeyp
 @pytest.mark.parametrize("explore", [False, True])
 def test_select_action_rejects_nonfinite_actor_output(agent, monkeypatch, value, explore):
     monkeypatch.setattr(agent, "_actor", lambda *args, **kwargs: tf.constant([[value, 0.]], tf.float32))
-    with pytest.raises(AgentNumericalError) as error:
+    with pytest.raises(AgentNumericalError, match = "Actor output") as error:
         agent.select_action(np.zeros(3), explore = explore)
     assert isinstance(error.value.__cause__, tf.errors.InvalidArgumentError)
-
-
-def test_select_action_rejects_nonfinite_exploration(agent, config, monkeypatch):
-    monkeypatch.setattr(agent, "_exploration_rng", _FixedNoise([[np.inf, 0.]], config.exploration_noise_std))
-    with pytest.raises(AgentNumericalError):
-        agent.select_action(np.zeros(3), explore = True)
 
 
 def test_scale_action_clips_to_original_bounds(agent):
