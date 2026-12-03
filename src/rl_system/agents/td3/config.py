@@ -67,6 +67,9 @@ class TD3Config(BaseModel):
     :param target_noise_clip: magnitude limit for target noise, in ``[0, 1]``.
     :param actor_output_init_limit: half-width of the Actor output kernel
         initialization range, in ``[1e-8, 0.1]``.
+    :param numerical_validation: static numerical validation mode; ``strict``
+        includes all checks, while ``basic`` omits post-Adam checks of weights
+        and floating-point optimizer state.
     :param actor: hidden-layer configuration for the Actor.
     :param critic: hidden-layer configuration used by both independent Critics.
     :raises pydantic.ValidationError: if a required field or cross-field constraint
@@ -93,6 +96,8 @@ class TD3Config(BaseModel):
     target_noise_clip: float = Field(ge = 0.0, le = 1.0)
 
     actor_output_init_limit: float = Field(ge = 1e-8, le = 0.1)
+
+    numerical_validation: Literal["strict", "basic"]
 
     actor: MLPConfig
     critic: MLPConfig

@@ -22,6 +22,8 @@ algorithm:
 
     actor_output_init_limit: 0.003
 
+    numerical_validation: basic
+
     actor:
       hidden_units: [512, 256]
       hidden_activations: [relu, relu]
