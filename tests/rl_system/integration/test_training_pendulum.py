@@ -35,6 +35,7 @@ def test_training_pendulum(tmp_path):
                 "target_policy_noise_std": 0.2,
                 "target_noise_clip": 0.5,
                 "actor_output_init_limit": 0.003,
+                "numerical_validation": "strict",
                 "actor": {
                     "hidden_units": [8, 8],
                     "hidden_activations": ["relu", "relu"],

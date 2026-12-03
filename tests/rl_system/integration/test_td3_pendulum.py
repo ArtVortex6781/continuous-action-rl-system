@@ -22,6 +22,7 @@ def test_td3_pendulum_smoke(tmp_path):
             'policy_delay': 2, 'exploration_noise_std': 0.1,
             'target_policy_noise_std': 0.2, 'target_noise_clip': 0.5,
             'actor_output_init_limit': 0.003,
+            "numerical_validation": "strict",
             'actor': {'hidden_units': [8, 8], 'hidden_activations': ['relu', 'relu']},
             'critic': {'hidden_units': [8, 8], 'hidden_activations': ['relu', 'relu']},
         }},
