@@ -209,21 +209,44 @@ class TD3Agent(OffPolicyAgent):
             raise AgentInputError(f"Invalid observation: {exc}") from exc
 
         obs_batch = tf.convert_to_tensor(obs[None, :], dtype = tf.float32)
+        explore = bool(explore)
+        noise: tf.Tensor | None = None
+        if explore:
+            noise_array = self._exploration_rng.normal(
+                loc = 0.0,
+                scale = self._config.exploration_noise_std,
+                size = (1, self._spec.action_dim),
+            ).astype(np.float32)
+            noise = tf.convert_to_tensor(noise_array, dtype = tf.float32)
+
+        return self._compute_action(obs_batch, noise, explore = explore).numpy()[0]
+
+    @_handle_graph_errors
+    @tf.function
+    def _compute_action(
+            self,
+            obs_batch: tf.Tensor,
+            noise: tf.Tensor | None,
+            *,
+            explore: bool,
+    ) -> tf.Tensor:
+        """Compute a batched action using the current Actor weights.
+
+        :param obs_batch: float32 observation of shape (1, observation_dim).
+        :param noise: float32 exploration noise of shape (1, action_dim),
+            or None when exploration is disabled.
+        :param explore: static Python flag selecting the exploration path.
+        :return: scaled float32 action tensor of shape (1, action_dim).
+        :raises AgentNumericalError: if action computation produces nonfinite values.
+        """
         normalized = self._actor(obs_batch, training = False)
         if explore:
-            with np.errstate(over = "ignore", invalid = "ignore"):
-                noise = self._exploration_rng.normal(
-                    loc = 0.0,
-                    scale = self._config.exploration_noise_std,
-                    size = (1, self._spec.action_dim),
-                ).astype(np.float32)
-            noise = tf.convert_to_tensor(noise, dtype = tf.float32)
             noisy_action = self._assert_finite(normalized + noise, "Exploration action")
             normalized = tf.clip_by_value(noisy_action, -1.0, 1.0)
         else:
             normalized = self._assert_finite(normalized, "Actor output")
 
-        return self._scale_action(normalized).numpy()[0]
+        return self._scale_action(normalized)
 
     def store_transition(
             self,
