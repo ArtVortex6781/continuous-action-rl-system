@@ -1,4 +1,4 @@
-"""Component tests for the sequential Trainer (subphase 1.6, step 2)."""
+"""Component tests for the sequential Trainer (subphases 1.6 and 2.1)."""
 
 import json
 from collections import Counter
@@ -154,6 +154,7 @@ def _episode(number, step, reward, length, terminated = False, truncated = False
         "episode_length": length,
         "terminated": terminated,
         "truncated": truncated,
+        "initial_observation": [-float(number)],
     }
 
 
@@ -269,6 +270,42 @@ def test_episode_history_and_partial_episode():
         "episode_length"] == 9
 
 
+def test_initial_observation_is_snapshotted_at_reset(monkeypatch):
+    trainer, env, agent, _ = _make_trainer(
+        total_steps = 3, endings = {2: (False, True)},
+    )
+    original_reset = env.reset
+    original_update = agent.update
+    expected = [[-1.0, 0.25, 2.5], [-2.0, 0.5, -3.5]]
+    observations = []
+
+    def reset(*, seed = None):
+        _, info = original_reset(seed = seed)
+        observation = np.array(expected[len(observations)], dtype = np.float32)
+        observations.append(observation)
+        return observation, info
+
+    def update():
+        # Mutate only after the transition has been stored, before the episode
+        # result is built (step 1 of the first episode and the partial episode).
+        observations[-1][:] = 100.0
+        return original_update()
+
+    monkeypatch.setattr(env, "reset", reset)
+    monkeypatch.setattr(agent, "update", update)
+
+    result = trainer.train()
+
+    completed = result["episode_metrics"][0]["initial_observation"]
+    partial = result["partial_episode"]["initial_observation"]
+    assert completed == expected[0]
+    assert partial == expected[1]
+    assert completed is not partial
+    assert all(type(value) is float for snapshot in (completed, partial) for value in snapshot)
+    assert all(np.all(observation == 100.0) for observation in observations)
+    assert json.loads(json.dumps(result, allow_nan = False)) == result
+
+
 @pytest.mark.parametrize("flags", [(True, False), (False, True), (True, True)])
 def test_last_step_finishes_episode_without_extra_reset(flags):
     trainer, env, agent, trace = _make_trainer(total_steps = 2, endings = {2: flags})
@@ -373,6 +410,7 @@ def test_trainer_is_single_use_after_success():
         (("update", 3), 3, 2, [_episode(1, 3, 3.0, 3, truncated = True)], None),
         (("reset", 2), 3, 3, [_episode(1, 3, 3.0, 3, truncated = True)], None),
         (("store", 4), 3, 3, [_episode(1, 3, 3.0, 3, truncated = True)], None),
+        (("update", 4), 4, 3, [_episode(1, 3, 3.0, 3, truncated = True)], _episode(2, 4, 2.0, 1)),
     ],
 )
 def test_failure_preserves_only_confirmed_state(
