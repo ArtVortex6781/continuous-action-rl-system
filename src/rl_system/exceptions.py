@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from rl_system.orchestrator import RunResult
+    from rl_system.run import RunResult
     from rl_system.training import TrainingResult
 
 __all__ = [
@@ -22,6 +22,16 @@ __all__ = [
     "TrainingInterruptedError",
     "OrchestratorError",
     "RunFinalizationError",
+    "StorageError",
+    "StorageInitializationError",
+    "StorageInputError",
+    "StorageInvalidRunIdError",
+    "StorageCreationError",
+    "StorageRunCreationError",
+    "StorageReadError",
+    "StorageJSONReadError",
+    "StorageWriteError",
+    "StorageJSONWriteError",
 ]
 
 
@@ -107,3 +117,43 @@ class RunFinalizationError(OrchestratorError):
     def __init__(self, message: str, result: "RunResult") -> None:
         super().__init__(message)
         self.result = result
+
+
+class StorageError(RLSystemError):
+    """Базовая ошибка подсистемы Storage."""
+
+
+class StorageInitializationError(StorageError):
+    """Ошибка инициализации корневой директории хранилища."""
+
+
+class StorageInputError(StorageError):
+    """Нарушение входного контракта хранилища."""
+
+
+class StorageInvalidRunIdError(StorageInputError):
+    """Некорректный внешний идентификатор Run."""
+
+
+class StorageCreationError(StorageError):
+    """Ошибка создания нового пространства хранения."""
+
+
+class StorageRunCreationError(StorageCreationError):
+    """Ошибка создания директории нового Run."""
+
+
+class StorageReadError(StorageError):
+    """Ошибка чтения сохранённых данных."""
+
+
+class StorageJSONReadError(StorageReadError):
+    """Ошибка чтения или десериализации JSON."""
+
+
+class StorageWriteError(StorageError):
+    """Ошибка записи данных в существующее пространство хранения."""
+
+
+class StorageJSONWriteError(StorageWriteError):
+    """Ошибка сериализации или записи JSON."""
