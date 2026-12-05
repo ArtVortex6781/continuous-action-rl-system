@@ -53,11 +53,13 @@ def setup(monkeypatch, tmp_path):
         "updates_per_second": 1.0,
         "episode_metrics": [{"episode": 1, "global_step": 2,
                              "episode_reward": -2.0, "episode_length": 2,
+                             "initial_observation": [1.0, 0.0, 0.5],
                              "terminated": False, "truncated": True}],
         "update_metrics": [{"global_step": 2, "update": 1,
                             "metrics": {"critic_1_loss": 0.5}}],
         "partial_episode": {"episode": 2, "global_step": 3,
                             "episode_reward": -1.0, "episode_length": 1,
+                            "initial_observation": [0.0, 1.0, -0.5],
                             "terminated": False, "truncated": False},
     }
     runs = tmp_path / "runs"
