@@ -28,6 +28,7 @@ class EpisodeMetrics(TypedDict):
     :param episode_length: number of successfully processed transitions in the episode.
     :param terminated: whether the environment terminated the episode.
     :param truncated: whether the environment truncated the episode.
+    :param initial_observation: independent snapshot of the observation returned by reset.
     """
 
     episode: int
@@ -36,6 +37,7 @@ class EpisodeMetrics(TypedDict):
     episode_length: int
     terminated: bool
     truncated: bool
+    initial_observation: list[float]
 
 
 class UpdateMetrics(TypedDict):
@@ -107,6 +109,7 @@ class Trainer:
             global_step: int,
             episode_reward: float,
             episode_length: int,
+            initial_observation: list[float],
             episode_metrics: list[EpisodeMetrics],
             update_metrics: list[UpdateMetrics],
     ) -> TrainingResult:
@@ -124,6 +127,7 @@ class Trainer:
                 "episode_length": episode_length,
                 "terminated": False,
                 "truncated": False,
+                "initial_observation": initial_observation,
             }
 
         return {
@@ -257,6 +261,7 @@ class Trainer:
         global_step = 0
         episode_reward = 0.0
         episode_length = 0
+        initial_observation: list[float] = []
         episode_metrics: list[EpisodeMetrics] = []
         update_metrics: list[UpdateMetrics] = []
         config = self._config
@@ -270,6 +275,7 @@ class Trainer:
 
         try:
             observation = self._initialize_environment()
+            initial_observation = observation.tolist()
 
             for step in range(1, config.total_steps + 1):
                 if step <= config.warmup_steps:
@@ -296,6 +302,7 @@ class Trainer:
                         "episode_length": episode_length,
                         "terminated": bool(terminated),
                         "truncated": bool(truncated),
+                        "initial_observation": initial_observation,
                     })
                     episode_reward = 0.0
                     episode_length = 0
@@ -343,6 +350,7 @@ class Trainer:
 
                 if episode_finished and step < config.total_steps:
                     observation, _ = self._env.reset()
+                    initial_observation = observation.tolist()
                 else:
                     observation = next_obs
 
@@ -352,6 +360,7 @@ class Trainer:
                 global_step = global_step,
                 episode_reward = episode_reward,
                 episode_length = episode_length,
+                initial_observation = initial_observation,
                 episode_metrics = episode_metrics,
                 update_metrics = update_metrics,
             )
@@ -363,6 +372,7 @@ class Trainer:
                 global_step = global_step,
                 episode_reward = episode_reward,
                 episode_length = episode_length,
+                initial_observation = initial_observation,
                 episode_metrics = episode_metrics,
                 update_metrics = update_metrics,
             )
@@ -373,6 +383,7 @@ class Trainer:
             global_step = global_step,
             episode_reward = episode_reward,
             episode_length = episode_length,
+            initial_observation = initial_observation,
             episode_metrics = episode_metrics,
             update_metrics = update_metrics,
         )
