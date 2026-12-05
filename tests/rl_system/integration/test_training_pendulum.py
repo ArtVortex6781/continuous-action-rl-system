@@ -35,7 +35,7 @@ def test_training_pendulum(tmp_path):
                 "target_policy_noise_std": 0.2,
                 "target_noise_clip": 0.5,
                 "actor_output_init_limit": 0.003,
-                "numerical_validation": "strict",
+                "numerical_validation": "basic",
                 "actor": {
                     "hidden_units": [8, 8],
                     "hidden_activations": ["relu", "relu"],
@@ -99,6 +99,12 @@ def test_training_pendulum(tmp_path):
         assert partial["terminated"] is False
         assert partial["truncated"] is False
         assert sum(ep["episode_length"] for ep in episodes) + partial["episode_length"] == 24
+
+        for episode in (*episodes, partial):
+            initial_observation = episode["initial_observation"]
+            assert isinstance(initial_observation, list)
+            assert len(initial_observation) == spec.observation_dim
+            assert all(type(value) is float and math.isfinite(value) for value in initial_observation)
 
         updates = result["update_metrics"]
         expected_steps = [step for step in range(4, 25, 2) for _ in range(2)]

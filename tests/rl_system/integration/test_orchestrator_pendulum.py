@@ -1,12 +1,13 @@
 """Integration test of the real local RL run and JSON export."""
 
-import json
+import math
 from datetime import datetime, timedelta
 from uuid import UUID
 
 import yaml
 
 from rl_system.orchestrator import Orchestrator
+from rl_system.storage import LocalRunStorage
 
 
 def test_orchestrator_pendulum(tmp_path):
@@ -66,7 +67,8 @@ def test_orchestrator_pendulum(tmp_path):
 
     result_path = Orchestrator(runs_dir = runs_dir).run(config_path)
 
-    result = json.loads(result_path.read_text(encoding = "utf-8"))
+    storage = LocalRunStorage(runs_dir)
+    result = storage.load_run_result(result_path.parent.name)
     assert UUID(result["run_id"]).version == 4
     assert result_path == runs_dir / result["run_id"] / "training_result.json"
     assert list(runs_dir.iterdir()) == [result_path.parent]
@@ -90,3 +92,9 @@ def test_orchestrator_pendulum(tmp_path):
     assert training["episode_count"] == len(training["episode_metrics"]) == 2
     assert training["partial_episode"]["episode_length"] == 4
     assert all(record["metrics"] for record in training["update_metrics"])
+
+    for episode in (*training["episode_metrics"], training["partial_episode"]):
+        initial_observation = episode["initial_observation"]
+        assert isinstance(initial_observation, list)
+        assert len(initial_observation) == result["environment_metadata"]["observation_dim"]
+        assert all(type(value) is float and math.isfinite(value) for value in initial_observation)
