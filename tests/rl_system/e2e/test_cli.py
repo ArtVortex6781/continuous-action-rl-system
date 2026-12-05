@@ -1,6 +1,7 @@
 """End-to-end tests of the installed RL command-line entry point."""
 
 import json
+import math
 import subprocess
 import sys
 
@@ -88,7 +89,14 @@ def test_cli_completes_local_run(tmp_path):
     training = result["training_result"]
     assert training["environment_steps"] == 8
     assert training["update_count"] == len(training["update_metrics"]) == 6
-    assert str(result_path.relative_to(tmp_path)) in process.stdout
+    assert training["episode_count"] == len(training["episode_metrics"]) == 1
+    assert training["partial_episode"]["episode_length"] == 2
+    for episode in (*training["episode_metrics"], training["partial_episode"]):
+        initial_observation = episode["initial_observation"]
+        assert isinstance(initial_observation, list)
+        assert len(initial_observation) == result["environment_metadata"]["observation_dim"]
+        assert all(type(value) is float and math.isfinite(value) for value in initial_observation)
+    assert str(result_path) in process.stdout
 
 
 def test_cli_rejects_invalid_configuration(tmp_path):
@@ -99,4 +107,6 @@ def test_cli_rejects_invalid_configuration(tmp_path):
 
     assert process.returncode == 1, process.stdout + "\n" + process.stderr
     assert "InvalidConfigError" in process.stderr
-    assert not (tmp_path / "runs").exists()
+    runs_dir = tmp_path / "runs"
+    assert runs_dir.is_dir()
+    assert not list(runs_dir.iterdir())
