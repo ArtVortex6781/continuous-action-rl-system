@@ -1,10 +1,8 @@
-"""Compose local RL runs, manage their lifecycle and export results."""
+"""Compose local RL runs and coordinate their lifecycle and finalization."""
 
-import json
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, TypedDict
 from uuid import uuid4
 
 import keras
@@ -14,73 +12,15 @@ from rl_system.config import load_config
 from rl_system.environment import make_environment
 from rl_system.exceptions import (
     RunFinalizationError,
+    StorageWriteError,
     TrainingError,
     TrainingInterruptedError,
 )
-from rl_system.training import Trainer, TrainingResult
+from rl_system.run import EnvironmentMetadata, ErrorInfo, RunResult
+from rl_system.storage import LocalRunStorage
+from rl_system.training import Trainer
 
-__all__ = [
-    "Orchestrator",
-    "RunStatus",
-    "EnvironmentMetadata",
-    "ErrorInfo",
-    "RunResult",
-]
-
-RunStatus = Literal["created", "running", "completed", "stopped", "failed"]
-
-
-class EnvironmentMetadata(TypedDict):
-    """Effective environment characteristics needed to interpret run results.
-
-    :param observation_dim: number of observation coordinates.
-    :param action_dim: number of action coordinates.
-    :param action_low: lower action bounds in environment units.
-    :param action_high: upper action bounds in environment units.
-    :param max_episode_steps: episode time limit, or None if unavailable.
-    """
-
-    observation_dim: int
-    action_dim: int
-    action_low: list[float]
-    action_high: list[float]
-    max_episode_steps: int | None
-
-
-class ErrorInfo(TypedDict):
-    """Serializable diagnostic information about an exception.
-
-    :param type: exception class name.
-    :param message: exception message.
-    :param traceback: formatted traceback, including exception chaining and notes.
-    """
-
-    type: str
-    message: str
-    traceback: str
-
-
-class RunResult(TypedDict):
-    """Local run snapshot with available training results and diagnostics.
-
-    :param run_id: independent UUID4 identifier of the run.
-    :param status: current run lifecycle status.
-    :param created_at: UTC ISO 8601 registration timestamp.
-    :param config: complete effective configuration snapshot.
-    :param environment_metadata: actual environment characteristics.
-    :param training_result: complete or partial result, or None if unavailable.
-    :param error: primary execution error or interruption, if any.
-    :param cleanup_error: environment close error, if any.
-    """
-
-    run_id: str
-    status: RunStatus
-    created_at: str
-    config: dict[str, Any]
-    environment_metadata: EnvironmentMetadata
-    training_result: TrainingResult | None
-    error: ErrorInfo | None
-    cleanup_error: ErrorInfo | None
+__all__ = ["Orchestrator"]
 
 
 class Orchestrator:
@@ -89,11 +29,13 @@ class Orchestrator:
     Each invocation creates its own environment, agent, trainer and run directory.
     Concurrent invocations are not supported because seeding is process-global.
 
-    :param runs_dir: root directory for local runs; relative paths use the CWD.
+    :param runs_dir: root directory for local runs; relative paths use the CWD
+        at construction.
+    :raises StorageInitializationError: if the storage root cannot be initialized.
     """
 
     def __init__(self, *, runs_dir: str | Path = "runs") -> None:
-        self._runs_dir = Path(runs_dir)
+        self._storage = LocalRunStorage(runs_dir)
 
     @staticmethod
     def _build_error_info(exc: Exception | KeyboardInterrupt) -> ErrorInfo:
@@ -104,27 +46,6 @@ class Orchestrator:
             "traceback": "".join(traceback.format_exception(exc)),
         }
 
-    @staticmethod
-    def _write_run_result(path: Path, result: RunResult) -> None:
-        """Replace a result file only after successful strict JSON serialization.
-
-        :param path: destination in an existing run directory.
-        :param result: current run snapshot.
-        :raises OSError: if writing or replacing the result file fails.
-        :raises ValueError: if the snapshot contains nonfinite numbers.
-        """
-        temp_path = path.with_suffix(path.suffix + ".tmp")
-        try:
-            with temp_path.open("w", encoding = "utf-8") as stream:
-                json.dump(result, stream, ensure_ascii = False, indent = 2, allow_nan = False)
-            temp_path.replace(path)
-        except Exception as exc:
-            try:
-                temp_path.unlink(missing_ok = True)
-            except Exception as cleanup_exc:
-                exc.add_note(f"Temporary file cleanup also failed: {cleanup_exc!r}")
-            raise
-
     def run(self, config_path: str | Path) -> Path:
         """Execute a local run and persist its available results.
 
@@ -134,14 +55,18 @@ class Orchestrator:
         primary execution error.
 
         :param config_path: path to the user YAML configuration.
-        :return: path to the final JSON result after successful training and finalization.
+        :return: absolute path to the final JSON result after successful training
+            and finalization.
         :raises RunFinalizationError: if training succeeds but closing or exporting fails.
         :raises TrainingError: if training fails or is interrupted with a partial result.
+        :raises StorageCreationError: if a new run directory cannot be registered.
+        :raises StorageWriteError: if the initial result cannot be saved after registration.
         :raises KeyboardInterrupt: if execution is interrupted outside the trainer.
         Other preparation and execution exceptions propagate with their original causes.
         """
         env = None
         result: RunResult | None = None
+        registered = False
         primary_error: Exception | KeyboardInterrupt | None = None
         cleanup_error: Exception | None = None
         export_error: Exception | None = None
@@ -165,13 +90,9 @@ class Orchestrator:
                 "max_episode_steps": getattr(env.spec, "max_episode_steps", None),
             }
 
-            run_id = str(uuid4())
-            run_dir = self._runs_dir / run_id
-            result_path = run_dir / "training_result.json"
-            run_dir.mkdir(parents = True, exist_ok = False)
             result = {
-                "run_id": run_id,
-                "status": "created",
+                "run_id": str(uuid4()),
+                "status": "running",
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "config": effective_config,
                 "environment_metadata": environment_metadata,
@@ -180,14 +101,20 @@ class Orchestrator:
                 "cleanup_error": None,
             }
 
-            result["status"] = "running"
-            self._write_run_result(result_path, result)
+            try:
+                self._storage.save_run_result(result, overwrite = False)
+            except StorageWriteError:
+                # Storage has created the directory, even though its first write failed.
+                registered = True
+                raise
+            registered = True
+
             result["training_result"] = trainer.train()
             result["status"] = "completed"
 
         except (Exception, KeyboardInterrupt) as exc:
             primary_error = exc
-            if result is not None:
+            if registered and result is not None:
                 if isinstance(exc, (TrainingInterruptedError, KeyboardInterrupt)):
                     result["status"] = "stopped"
                 else:
@@ -205,15 +132,15 @@ class Orchestrator:
         if primary_error is not None and cleanup_error is not None:
             primary_error.add_note(f"Environment cleanup also failed: {cleanup_error!r}")
 
-        # A failed preparation has no registered run and therefore no result file.
-        if result is not None:
+        # Only a known registration permits final export into an existing directory.
+        if registered and result is not None:
             if primary_error is not None:
                 result["error"] = self._build_error_info(primary_error)
             if cleanup_error is not None:
                 result["cleanup_error"] = self._build_error_info(cleanup_error)
 
             try:
-                self._write_run_result(result_path, result)
+                result_path = self._storage.save_run_result(result, overwrite = True)
             except Exception as exc:
                 export_error = exc
 
