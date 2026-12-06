@@ -110,6 +110,21 @@ def test_agent_creates_six_independent_models(agent, spec):
         assert critic.output_shape == (None, 1)
 
 
+def test_get_checkpoint_models_returns_current_main_models(agent):
+    models = agent.get_checkpoint_models()
+    assert list(models) == ["actor", "critic_1"]
+    assert models["actor"] is agent._actor
+    assert models["critic_1"] is agent._critic_1
+    assert all(isinstance(model, keras.Model) for model in models.values())
+
+    second = agent.get_checkpoint_models()
+    assert second is not models
+    assert list(second) == list(models)
+    assert all(second[name] is models[name] for name in models)
+    models.clear()
+    assert list(agent.get_checkpoint_models()) == ["actor", "critic_1"]
+
+
 def test_target_weights_are_exact_initial_copies(agent):
     for source, target in _network_pairs(agent):
         for source_weight, target_weight in zip(source.weights, target.weights, strict = True):
