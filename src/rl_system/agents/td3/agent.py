@@ -545,3 +545,13 @@ class TD3Agent(OffPolicyAgent):
             metrics["actor_loss"] = float(actor_loss.numpy())
 
         return metrics
+
+    def get_checkpoint_models(self) -> dict[str, keras.Model]:
+        """Return current Actor and Critic 1 for synchronous checkpoint saving.
+
+        :return: a new ordered dictionary containing live model references.
+        """
+        return {
+            "actor": self._actor,
+            "critic_1": self._critic_1,
+        }
