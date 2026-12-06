@@ -1,14 +1,17 @@
 """Minimal contract for an off-policy reinforcement learning agent."""
 
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import keras
 
 __all__ = ["OffPolicyAgent"]
 
 
 class OffPolicyAgent(Protocol):
-    """Operations used by a trainer without exposing agent internals."""
+    """Operations used by training and checkpoint coordination."""
 
     def select_action(
             self,
@@ -49,5 +52,13 @@ class OffPolicyAgent(Protocol):
         """Perform an agent update if sufficient experience is available.
 
         :return: update metrics, or None when no update was performed.
+        """
+        ...
+
+    def get_checkpoint_models(self) -> "dict[str, keras.Model]":
+        """Return the ordered mapping of current models for checkpoint saving.
+
+        Models are live references, not copies or complete training state.
+        :return: model names mapped to their current Keras models.
         """
         ...
