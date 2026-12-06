@@ -9,6 +9,7 @@ import keras
 import numpy as np
 import tensorflow as tf
 
+from rl_system.agents.action_scaler import ActionScaler
 from rl_system.agents.base import OffPolicyAgent
 from rl_system.agents.td3.config import TD3Config
 from rl_system.agents.td3.networks import (
@@ -17,11 +18,11 @@ from rl_system.agents.td3.networks import (
     create_target_network,
 )
 from rl_system.agents.td3.replay_buffer import ReplayBuffer
+from rl_system.agents.validation import as_float32_array
 from rl_system.exceptions import (
     AgentInputError,
     AgentNumericalError,
     AgentUpdateError,
-    UnsupportedSpaceError,
 )
 
 if TYPE_CHECKING:
@@ -82,7 +83,7 @@ class TD3Agent(OffPolicyAgent):
     ) -> None:
         self._spec = spec
         self._config = config
-        self._initialize_action_scaling()
+        self._action_scaler = ActionScaler(spec.action_low, spec.action_high)
 
         self._actor = build_actor(
             spec, config.actor, output_init_limit = config.actor_output_init_limit
@@ -119,52 +120,6 @@ class TD3Agent(OffPolicyAgent):
         self._target_noise_rng = np.random.default_rng(target_noise_seed)
         self._update_count = 0
 
-    def _initialize_action_scaling(self) -> None:
-        """Prepare float32 affine scaling constants and action bounds.
-
-        :raises UnsupportedSpaceError: if scaling cannot retain a finite,
-            nondegenerate action range in float32.
-        """
-        low = self._spec.action_low
-        high = self._spec.action_high
-        low64 = low.astype(np.float64)
-        high64 = high.astype(np.float64)
-        midpoint = ((high64 + low64) / 2.0).astype(np.float32)
-        half_range = ((high64 - low64) / 2.0).astype(np.float32)
-
-        if np.any(half_range <= 0):
-            raise UnsupportedSpaceError("Action scaling requires a positive float32 half range")
-
-        self._action_midpoint = tf.convert_to_tensor(midpoint, dtype = tf.float32)
-        self._action_half_range = tf.convert_to_tensor(half_range, dtype = tf.float32)
-        self._action_low = tf.convert_to_tensor(low, dtype = tf.float32)
-        self._action_high = tf.convert_to_tensor(high, dtype = tf.float32)
-
-        scaled_low = self._action_midpoint - self._action_half_range
-        scaled_high = self._action_midpoint + self._action_half_range
-        if (
-                not np.all(np.isfinite(scaled_low.numpy()))
-                or not np.all(np.isfinite(scaled_high.numpy()))
-        ):
-            raise UnsupportedSpaceError("Action scaling endpoints must be finite in float32")
-
-        clipped_low = tf.clip_by_value(scaled_low, self._action_low, self._action_high)
-        clipped_high = tf.clip_by_value(scaled_high, self._action_low, self._action_high)
-        if np.any(clipped_low.numpy() >= clipped_high.numpy()):
-            raise UnsupportedSpaceError("Action scaling must retain a nonzero float32 range")
-
-    def _scale_action(self, action: tf.Tensor) -> tf.Tensor:
-        """Map normalized actions to the environment's action units with clipping.
-
-        :param action: normalized action tensor with action_dim on its last axis.
-        :return: scaled action tensor, preserving the gradient path.
-        """
-        return tf.clip_by_value(
-            self._action_midpoint + self._action_half_range * action,
-            self._action_low,
-            self._action_high,
-        )
-
     @staticmethod
     def _assert_finite(value: tf.Tensor, name: str) -> tf.Tensor:
         """Create a marked numerical check and return its checked tensor.
@@ -191,21 +146,10 @@ class TD3Agent(OffPolicyAgent):
         if not isinstance(explore, (bool, np.bool_)):
             raise AgentInputError("explore must be a boolean")
 
-        try:
-            obs = np.asarray(observation)
-            if obs.shape != (self._spec.observation_dim,):
-                raise ValueError(
-                    f"observation must have shape ({self._spec.observation_dim},), "
-                    f"got {obs.shape}"
-                )
-            if obs.dtype.kind not in ("i", "u", "f"):
-                raise TypeError("observation must contain real numeric values")
-            with np.errstate(over = "ignore", invalid = "ignore"):
-                obs = obs.astype(np.float32)
-            if not np.all(np.isfinite(obs)):
-                raise ValueError("observation must contain finite float32 values")
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise AgentInputError(f"Invalid observation: {exc}") from exc
+        obs = as_float32_array(
+            observation, (self._spec.observation_dim,), "observation",
+            error_cls = AgentInputError, copy = False,
+        )
 
         obs_batch = tf.convert_to_tensor(obs[None, :], dtype = tf.float32)
         noise: tf.Tensor | None = None
@@ -240,7 +184,7 @@ class TD3Agent(OffPolicyAgent):
         if noise is not None:
             normalized = tf.clip_by_value(normalized + noise, -1.0, 1.0)
 
-        return self._scale_action(normalized)
+        return self._action_scaler.scale(normalized)
 
     def store_transition(
             self,
@@ -263,7 +207,7 @@ class TD3Agent(OffPolicyAgent):
         """
         try:
             action_array = np.asarray(action)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise AgentInputError(f"Invalid transition action: {exc}") from exc
 
         # Shape, dtype and finiteness validation belong to ReplayBuffer.
@@ -278,12 +222,9 @@ class TD3Agent(OffPolicyAgent):
         ):
             raise AgentInputError("Transition action is outside the environment bounds")
 
-        try:
-            self._replay_buffer.add(
-                obs, action_array, reward, next_obs, terminated, truncated
-            )
-        except (TypeError, ValueError) as exc:
-            raise AgentInputError(f"Invalid transition: {exc}") from exc
+        self._replay_buffer.add(
+            obs, action_array, reward, next_obs, terminated, truncated
+        )
 
     def _compute_bellman_target(
             self,
@@ -307,7 +248,7 @@ class TD3Agent(OffPolicyAgent):
         noise_clip = self._config.target_noise_clip
         noise = tf.clip_by_value(noise, -noise_clip, noise_clip)
         normalized = tf.clip_by_value(normalized + noise, -1.0, 1.0)
-        target_action = self._scale_action(normalized)
+        target_action = self._action_scaler.scale(normalized)
 
         q1 = self._target_critic_1([next_obs, target_action], training = False)
         q2 = self._target_critic_2([next_obs, target_action], training = False)
@@ -504,7 +445,7 @@ class TD3Agent(OffPolicyAgent):
         """
         with tf.GradientTape() as tape:
             normalized = self._actor(obs, training = True)
-            actions = self._scale_action(normalized)
+            actions = self._action_scaler.scale(normalized)
             q = self._critic_1([obs, actions], training = False)
             loss = -tf.reduce_mean(q)
 
