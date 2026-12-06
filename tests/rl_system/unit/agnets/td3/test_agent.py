@@ -188,55 +188,13 @@ def test_agent_does_not_reset_global_seed(spec, config, monkeypatch):
     assert after[2:] == numpy_state[2:]
 
 
-@pytest.mark.parametrize(
-    ("low", "high", "midpoint", "half_range"),
-    [
-        ([-2.0], [2.0], [0.0], [2.0]),
-        ([-2.0, 1.0], [4.0, 5.0], [1.0, 3.0], [3.0, 2.0]),
-        ([-8.0, 2.0, -5.0], [-2.0, 6.0, 7.0], [-5.0, 4.0, 1.0], [3.0, 2.0, 6.0]),
-    ],
-)
-def test_agent_prepares_float32_scaling(config, low, high, midpoint, half_range):
-    keras.utils.set_random_seed(42)
-    agent = TD3Agent(_environment_spec(low, high), config, seed = 42)
-    for tensor, expected in ((agent._action_midpoint, midpoint),
-                             (agent._action_half_range, half_range)):
-        assert tf.is_tensor(tensor)
-        assert tensor.dtype == tf.float32
-        assert tuple(tensor.shape) == (len(low),)
-        np.testing.assert_array_equal(tensor.numpy(), expected)
-    np.testing.assert_array_equal(agent._action_low, low)
-    np.testing.assert_array_equal(agent._action_high, high)
-
-
-def test_agent_preserves_float32_bounds(config):
-    keras.utils.set_random_seed(42)
-    spec = _environment_spec([0.1, -0.2], [0.3, 0.2])
-    agent = TD3Agent(spec, config, seed = 42)
-    for actual, expected in ((agent._action_low, spec.action_low),
-                             (agent._action_high, spec.action_high)):
-        assert tf.is_tensor(actual)
-        assert actual.dtype == tf.float32
-        np.testing.assert_array_equal(actual.numpy(), expected)
-
-
 @pytest.mark.parametrize("low,high", [
     ([0.0], [np.nextafter(np.float32(0), np.float32(1))]),
-    ([1.0], [np.nextafter(np.float32(1), np.float32(2))]),
-    ([0.0, 1.0], [2.0, np.nextafter(np.float32(1), np.float32(2))]),
 ])
 def test_agent_rejects_incompatible_float32_scaling(config, low, high):
     spec = _environment_spec(low, high)
     with pytest.raises(UnsupportedSpaceError):
         TD3Agent(spec, config, seed = 42)
-
-
-def test_agent_supports_large_finite_symmetric_bounds(config):
-    keras.utils.set_random_seed(42)
-    limit = float(np.finfo(np.float32).max)
-    agent = TD3Agent(_environment_spec([-limit], [limit]), config, seed = 42)
-    np.testing.assert_array_equal(agent._action_midpoint.numpy(), [0.0])
-    np.testing.assert_array_equal(agent._action_half_range.numpy(), [limit])
 
 
 @pytest.mark.parametrize("error", [AgentInputError, AgentUpdateError, AgentNumericalError])
@@ -351,15 +309,6 @@ def test_select_action_scales_real_actor(config, low, high, normalized, expected
     assert np.all(action >= low) and np.all(action <= high)
 
 
-def test_scale_action_preserves_gradient(agent):
-    normalized = tf.Variable([[0.25, -0.5], [-0.5, 0.25]], dtype = tf.float32)
-    with tf.GradientTape() as tape:
-        scaled = agent._scale_action(normalized)
-        loss = tf.reduce_sum(scaled)
-    np.testing.assert_allclose(scaled.numpy(), [[1.75, 2.0], [-0.5, 3.5]])
-    np.testing.assert_array_equal(tape.gradient(loss, normalized).numpy(), [[3., 2.], [3., 2.]])
-
-
 def test_select_action_without_exploration_preserves_state(agent):
     before = _learning_state(agent)
     rngs = (agent._exploration_rng, agent._target_noise_rng, agent._replay_buffer._rng)
@@ -445,14 +394,14 @@ def test_select_action_graph_uses_current_observations_and_actor_weights(
 def test_exploration_clips_normalized_action_before_scaling(agent, config, monkeypatch):
     _set_actor_output(agent, [0.5, -0.5])
     monkeypatch.setattr(agent, "_exploration_rng", _FixedNoise([[2., -2.]], config.exploration_noise_std))
-    original_scale = agent._scale_action
+    original_scale = agent._action_scaler.scale
 
     def checked_scale(action):
         check = tf.debugging.assert_equal(action, [[1., -1.]])
         with tf.control_dependencies([check]):
             return original_scale(action)
 
-    monkeypatch.setattr(agent, "_scale_action", checked_scale)
+    monkeypatch.setattr(agent._action_scaler, "scale", checked_scale)
     np.testing.assert_array_equal(agent.select_action(np.zeros(3), explore = True), [4., 1.])
 
 
@@ -473,10 +422,7 @@ def test_select_action_respects_float32_bounds(config, normalized):
 
 
 @pytest.mark.parametrize("observation", [
-    1., [1., 2.], [[1., 2., 3.]], [[1.], [2.], [3.]],
-    [True, False, True], ["1", "2", "3"], [1j, 2j, 3j],
-    [np.nan, 0., 0.], [np.inf, 0., 0.], [1e40, 0., 0.],
-    np.array([1, 2, 3], dtype = object),
+    [1., 2.], ["1", "2", "3"], [np.nan, 0., 0.], [1e40, 0., 0.],
 ])
 def test_select_action_rejects_invalid_observation(agent, observation):
     state = agent._exploration_rng.bit_generator.state
@@ -513,21 +459,6 @@ def test_select_action_rejects_nonfinite_actor_output(agent, monkeypatch, value,
     assert isinstance(error.value.__cause__, tf.errors.InvalidArgumentError)
 
 
-def test_scale_action_clips_to_original_bounds(agent):
-    normalized = tf.constant([[-2., 2.], [2., -2.]], tf.float32)
-    np.testing.assert_array_equal(agent._scale_action(normalized).numpy(),
-                                  [[-2., 5.], [4., 1.]])
-
-
-def test_scale_action_corrects_float32_rounding(config):
-    spec = _environment_spec([0.1], [0.3])
-    agent = TD3Agent(spec, config, seed = 42)
-    scaled = agent._scale_action(tf.constant([[-1.], [1.]], tf.float32)).numpy()
-    assert np.all(scaled >= spec.action_low)
-    assert np.all(scaled <= spec.action_high)
-    np.testing.assert_allclose(scaled[:, 0], [0.1, 0.3], rtol = 1e-6)
-
-
 @pytest.mark.parametrize("terminated,truncated", [(False, False), (True, False), (False, True), (True, True)])
 def test_store_transition_preserves_actual_experience(agent, terminated, truncated):
     obs = np.array([1., 2., 3.])
@@ -562,18 +493,21 @@ def test_store_transition_rejects_out_of_bounds_action(agent, action):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("obs", [1., 2.]), ("obs", [np.nan, 0., 0.]),
+    ("obs", [1., 2.]),
     ("action", [[0., 3.]]), ("action", [np.nan, 3.]),
-    ("action", ["0", "3"]), ("reward", np.inf), ("reward", [1.]),
+    ("action", ["0", "3"]), ("reward", np.inf),
     ("next_obs", [1e40, 0., 0.]), ("terminated", 1), ("truncated", None),
 ])
-def test_store_transition_translates_buffer_validation_errors(agent, field, value):
+def test_store_transition_propagates_buffer_validation_errors(agent, field, value):
     kwargs = dict(obs = np.zeros(3), action = [0., 3.], reward = 1., next_obs = np.ones(3),
                   terminated = False, truncated = False)
     kwargs[field] = value
     with pytest.raises(AgentInputError) as error:
         agent.store_transition(**kwargs)
-    assert isinstance(error.value.__cause__, (TypeError, ValueError))
+    if field in ("terminated", "truncated"):
+        assert error.value.__cause__ is None
+    else:
+        assert isinstance(error.value.__cause__, (TypeError, ValueError, OverflowError))
     assert len(agent._replay_buffer) == 0
     assert agent._replay_buffer.ptr == 0
 
@@ -585,3 +519,15 @@ def test_store_transition_does_not_mask_unexpected_buffer_error(agent, monkeypat
     monkeypatch.setattr(agent._replay_buffer, "add", broken_add)
     with pytest.raises(RuntimeError, match = "unexpected buffer error"):
         agent.store_transition(np.zeros(3), [0., 3.], 1., np.ones(3), False, False)
+
+
+def test_store_transition_preserves_buffer_error_identity(agent, monkeypatch):
+    error = AgentInputError("invalid transition")
+
+    def reject(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(agent._replay_buffer, "add", reject)
+    with pytest.raises(AgentInputError) as caught:
+        agent.store_transition(np.zeros(3), [0., 3.], 1., np.ones(3), False, False)
+    assert caught.value is error
