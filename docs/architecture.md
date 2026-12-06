@@ -1,7 +1,7 @@
 # Архитектура системы обучения с подкреплением
 
-> **Статус документа:** Этап 1 завершён: RL-ядро реализовано, протестировано и вычислительно оптимизировано. Согласованы архитектура и план реализации 2.1 (Local Run Storage); реализация предстоит.
-> **Редакция:** 0.15 от 05.12.2026 (проектирование Local Run Storage и контрактов 2.1).
+> **Статус документа:** Этап 1 и подфаза 2.1 завершены. Архитектура и рабочий план 2.2 (Checkpoints) согласованы; реализация и проверки предстоят.
+> **Редакция:** 0.16 от 06.12.2026 (завершение 2.1 и проектирование Checkpoints).
 > **Главный архитектурный чат:** `00 — Архитектура системы`.
 
 ## 0. Как пользоваться документом
@@ -133,11 +133,11 @@ flowchart LR
 
 | ID | Требование | Минимальная проверка |
 |---|---|---|
-| **FR-01** | Задать конфигурацию: среду, алгоритм, гиперпараметры, лимиты обучения и seed; позднее — настройки checkpoint/evaluation/tracking. Сохранить **фактически применённую** конфигурацию и seed. | Повторно прочитать параметры конкретного `Run`. |
+| **FR-01** | Задать конфигурацию: среду, алгоритм, гиперпараметры, лимиты обучения и seed; интервал checkpoint; позднее — настройки evaluation/tracking. Сохранить **фактически применённую** конфигурацию и seed. | Повторно прочитать параметры конкретного `Run`. |
 | **FR-02** | Создать и запустить отдельный `Run` с локальным идентификатором, не требуя доступного VPS; группировку в `Experiment` уточнить на Этапе 5 или 6. | Запуск начинается при недоступном tracking backend. |
 | **FR-03** | Выполнить обучение собственного TD3: взаимодействовать со средой, собирать transitions, использовать Replay Buffer, обновлять нейросети. | Работает завершённый training loop на выбранной среде. |
 | **FR-04** | Собирать основные обучающие метрики (reward, длина эпизода, полная история update metrics, счётчики и время; см. 6.8). | Метрики связаны с `Run` и шагами обучения. |
-| **FR-05** | Периодически и при штатном завершении сохранять **policy checkpoint**; уметь загрузить его для применения и Evaluation. Полный resume-training не обязателен. | Сохранённая политика успешно загружается в новом контексте. |
+| **FR-05** | Периодически и на последнем шаге Training предпринимать сохранение Actor и Critic 1; независимо загружать модели для inference и Evaluation. Ожидаемые отказы записи не останавливают Training. Полный resume-training не обязателен. | Сохранённая политика успешно загружается в новом контексте. |
 | **FR-06** | Поддерживать штатное, пользовательское и аварийное завершение; сохранить доступные результаты и установить корректный статус. | Завершение по лимиту / ручная остановка / моделируемая ошибка. |
 | **FR-07** | Независимо выполнить Evaluation сохранённой политики: отдельная среда, эпизоды без обновления весов, несколько seed/эпизодов, агрегированные показатели. Можно выполнить **позже и повторно**. | Результат Evaluation привязан к конкретным `Run` и checkpoint. |
 | **FR-08** | Централизованно передавать experiment/run metadata, effective config, batches метрик, результаты Evaluation и статусы через TrackingClient → API → PostgreSQL. | Данные доступны на сервере по завершении синхронизации. |
@@ -182,16 +182,16 @@ flowchart LR
 | **Agent Factory** | Выбирает реализованный алгоритм, валидирует его специализированные параметры, создаёт Agent и возвращает JSON-совместимый snapshot параметров (6.9). | Не владеет Run, средой или глобальным seeding; не дублирует проверки Agent/Environment. |
 | **CLI** | Разбирает аргументы, вызывает Orchestrator, сообщает результат/ошибку и возвращает exit code (6.9.6). | Не загружает конфигурацию самостоятельно, не управляет Training или сохранением результатов. |
 | **Environment integration** | Создаёт Gymnasium-среду по `EnvironmentConfig`, проверяет пространства и извлекает `EnvironmentSpec`; при ошибке проверки закрывает уже созданный экземпляр. | Не вызывает `reset()` ради инициализации/seed, не обучает агент, не хранит replay и не управляет Run. После успешной передачи среду закрывает её владелец (в основном Orchestrator). Собственный Environment ABC не нужен. |
-| **RL Core / Agent** | Собственная реализация TD3: Actor/Critics, target networks, Replay Buffer, выбор действия, обновления и в будущем сериализация/загрузка policy. По ограниченному `OffPolicyAgent`-контракту принимает transitions, возвращает action и метрики updates; владеет буфером и его sampling. | Не вызывает `env.step()` и не управляет эпизодами, всем Run или tracking. TD3-математика и backend-specific вычисления не проникают в Trainer/Orchestrator; Orchestrator использует общий Keras API только для глобального seeding. |
-| **Training** | Управляет взаимодействиями со средой, seeding, эпизодами, расписанием warm-up/updates, собирает метрики и выводит настраиваемый консольный прогресс. Возвращает TrainingResult либо передаёт доступный частичный результат через исключение (6.8). В Этапе 2 — расписание checkpoints. | Не создаёт/закрывает среду и Agent, не управляет Run, не выполняет RL-математику, файловое сохранение, HTTP/SQL или независимую Evaluation. |
+| **RL Core / Agent** | Собственная реализация TD3: Actor/Critics, target networks, Replay Buffer, выбор действия, обновления и предоставление именованных моделей для checkpoint. По ограниченному `OffPolicyAgent`-контракту принимает transitions, возвращает action и метрики updates; владеет буфером и его sampling. | Не вызывает `env.step()` и не управляет эпизодами, всем Run или tracking. TD3-математика и backend-specific вычисления не проникают в Trainer/Orchestrator; Orchestrator использует общий Keras API только для глобального seeding. |
+| **Training** | Управляет взаимодействиями со средой, seeding, эпизодами, расписанием warm-up/updates, собирает метрики и выводит настраиваемый консольный прогресс. Возвращает TrainingResult либо передаёт доступный частичный результат через исключение (6.8). Вызывает обязательный checkpoint callback по расписанию (2.2). | Не создаёт/закрывает среду и Agent, не управляет Run, не выполняет RL-математику, файловое сохранение, HTTP/SQL или независимую Evaluation. |
 | **Evaluation** | Загружает сохранённую policy, создаёт **отдельный экземпляр** среды, выполняет эпизоды без update, считает агрегаты, сообщает идентификаторы Run/checkpoint/seeds. | Не использует тренировочный Replay Buffer, не изменяет веса/состояние Training, не требует работающего обучающего процесса. |
-| **Local Run Storage** | Самостоятельный компонент локального хранения: организует пространство Run, сохраняет и загружает RunResult; в следующих подфазах — checkpoints, Evaluation и графики по согласованным контрактам. | Не определяет статус, расписание, метрики или жизненный цикл эксперимента; не управляет Agent и не содержит HTTP. Не предоставляет низкоуровневый доступ к ФС вместо предметных операций. |
+| **Local Run Storage** | Самостоятельный компонент локального хранения: регистрирует Run и создаёт его структуру, сохраняет и загружает RunResult и отдельные Keras-модели; далее — Evaluation и графики по согласованным контрактам. | Не определяет статус, расписание, метрики или жизненный цикл эксперимента; не управляет Agent и не содержит HTTP. Не предоставляет низкоуровневый доступ к ФС вместо предметных операций. |
 | **TrackingClient** | Переводит предметные данные в API-запросы; пакетирование, timeout, retry, outbox и подтверждение доставки; умеет синхронизировать результаты. | Не обучает, не решает, какие метрики важны, и не использует SQLAlchemy/доступ к PostgreSQL. |
 | **Analysis / Visualization** | Читает локальные результаты или Tracking API, строит графики/сравнения, при необходимости сохраняет PNG локально. | Не управляет Training, не меняет agent, не обращается к PostgreSQL напрямую. Пока простые функции, не generic dashboard. |
 
 В 1.4 реализованы `TD3Config`, `MLPConfig` и фабрики Keras Functional-моделей Actor/Critic/target (см. 6.6). Реализованный TD3Agent (1.5, см. 6.7) владеет шестью сетями, тремя Adam, Replay Buffer и отдельными локальными RNG. Он применяет шум и единое дифференцируемое масштабирование действий; Critics принимают реальные действия среды. Trainer работает исключительно через `OffPolicyAgent`, не управляя внутренними обновлениями или состоянием агента.
 
-Критическое разделение: **Training знает, когда обновлять/сохранять; Agent знает, как обучаться и сериализовать policy; Local Run Storage знает, куда и как сохранять и откуда загружать**. `Orchestrator` отвечает за общий жизненный цикл и финальные решения по статусам, а не за каждый шаг обучения.
+Критическое разделение: **Training знает, когда обновлять/сохранять; Agent знает, как обучаться и какие модели предоставить; Orchestrator связывает компоненты через callback; Local Run Storage знает, куда и как сериализовать, сохранять и откуда загружать**. `Orchestrator` отвечает за общий жизненный цикл и финальные решения по статусам, а не за каждый шаг обучения.
 
 ### 5.2. Tracking-подсистема
 
@@ -234,7 +234,7 @@ flowchart LR
 
 **Training:** `Configuration → Orchestrator → Training ↔ (Environment, Agent) → Agent updates → metrics`.
 
-**Checkpoint / Evaluation:** `Training (когда) → Agent (что/как сериализовать) → Local Run Storage (куда) → загрузка в Evaluation → результаты`.
+**Checkpoint / Evaluation:** `Training (когда) → callback Orchestrator → Agent (какие модели) → Local Run Storage (сериализация и хранение) → независимая загрузка и inference → Evaluation`.
 
 **Tracking:** `effective config / metrics / evaluation / statuses → TrackingClient → HTTPS → Nginx → API → Persistence → PostgreSQL`; при неудаче — устойчивый локальный outbox → повторная синхронизация.
 
@@ -306,7 +306,7 @@ flowchart LR
 - `store_transition(obs, action, reward, next_obs, terminated, truncated) -> None` — передать опыт агенту; его внутренний Replay Buffer недоступен Trainer напрямую.
 - `update() -> dict[str, float] | None` — по запросу Trainer агент сам проверяет готовность буфера; недостаточно данных → `None`, выполненный update → словарь метрик. Набор метрик не обязан быть одинаковым на каждом обновлении (Actor обновляется реже Critic).
 
-**Граница расписаний:** Trainer управляет взаимодействиями со средой, начальной фазой случайных действий через `action_space.sample()`, моментами и частотой запросов update. Агент выбирает действие политики, применяет exploration noise, хранит опыт и выполняет алгоритмическое обновление, в том числе TD3-specific `policy_delay` и target policy smoothing. Начальная фаза случайных действий, порог старта обучения (`learning_starts`) и размер batch — разные понятия. Сигнатуры сохранения/загрузки policy не фиксируются в 1.3: их определим при проектировании checkpoint, без заглушек `NotImplementedError` сейчас.
+**Граница расписаний:** Trainer управляет взаимодействиями со средой, начальной фазой случайных действий через `action_space.sample()`, моментами и частотой запросов update. Агент выбирает действие политики, применяет exploration noise, хранит опыт и выполняет алгоритмическое обновление, в том числе TD3-specific `policy_delay` и target policy smoothing. Начальная фаза случайных действий, порог старта обучения (`learning_starts`) и размер batch — разные понятия. В 2.2 Protocol расширяется операцией `get_checkpoint_models() -> dict[str, keras.Model]`: TD3Agent возвращает новый словарь ссылок на текущие Actor и Critic 1 в порядке `actor`, `critic_1`. Не клонировать модели и не копировать веса; вызывающий код не изменяет их, сохранение синхронное, параллельных updates нет. Имена — безопасные имена файлов без расширения/компонентов пути. Зависимость аннотаций от Keras допустима в текущем MVP, без обязательного runtime-импорта Keras в base.py.
 
 **Replay Buffer:** отдельный класс `ReplayBuffer` в `rl_system/agents/td3/replay_buffer.py`, принадлежит TD3Agent, но сам не зависит от Gymnasium, TensorFlow/Keras и конфигурационных моделей. Конструктор принимает обязательные `capacity`, `obs_dim`, `act_dim`, `seed`; методы `add(obs, action, reward, next_obs, terminated, truncated)`, `sample(batch_size) -> ReplayBatch`, `__len__()`. Память выделяется заранее, массивы одинакового индекса образуют один transition; при заполнении новые записи перезаписывают старые циклически (`ptr`, `size`).
 
@@ -379,7 +379,7 @@ create_target_network(model: keras.Model) -> keras.Model
 
 #### 6.7.1. Публичный контракт, владение и начальное состояние
 
-`rl_system/agents/td3/agent.py`: обычный класс `TD3Agent(OffPolicyAgent)`, явно реализующий три метода Protocol (6.5). Конструктор:
+`rl_system/agents/td3/agent.py`: обычный класс `TD3Agent(OffPolicyAgent)`, явно реализующий методы Protocol (6.5). Конструктор:
 
 ```python
 TD3Agent(spec: EnvironmentSpec, config: TD3Config, *, seed: int)
@@ -393,7 +393,7 @@ TD3Agent(spec: EnvironmentSpec, config: TD3Config, *, seed: int)
 
 #### 6.7.2. Действия и transitions
 
-Для всех трёх вычислительных путей (inference, target action, Actor update) используется единое дифференцируемое преобразование `_scale_action(u)`:
+Для всех трёх вычислительных путей (inference, target action, Actor update) используется единое дифференцируемое преобразование `ActionScaler.scale(u)` (6.11):
 
 ```text
 m = (high + low) / 2
@@ -403,7 +403,7 @@ a = clip(m + h * u, low, high)        # покоординатно
 
 Исходные границы уже гарантированно `float32` в `EnvironmentSpec`. `m` и `h` вычисляются один раз в NumPy с промежуточным `float64`, затем сохраняются как `float32` tensors вместе с границами для общего clipping в TensorFlow. При создании Agent однократно проверить положительность half range, конечность крайних значений аффинного преобразования до clipping (`m-h`, `m+h` в используемой арифметике) и невырожденность диапазона после clipping. Несовместимая среда отклоняется через `UnsupportedSpaceError`; без `longdouble`, `nextafter`, inward rounding и повторной проверки представимости исходных bounds. Поддерживаются многомерные и несимметричные диапазоны. Общий clipping гарантирует допустимые действия во всех трёх путях и корректирует округление; внутри диапазона сохраняется градиент масштабирования, за границами clipping может обнулить его. При конечном `u` в `[-1,1]` и проверенных статических параметрах отдельная runtime-проверка конечности scaled action не нужна.
 
-**`select_action(observation, *, explore)`**: вход — один вектор `(observation_dim,)` с вещественными/целочисленными числовыми значениями, конечными после преобразования в `float32`; `explore` — логическое значение. Некорректные формы не исправляются через произвольный reshape. Добавить batch dimension, выполнить прямой вызов Actor с `training=False` (не `predict()`); форма гарантирована архитектурой и тестами. Проверить конечность непосредственно выхода Actor в обоих режимах. При `explore=True` сгенерировать отдельный Gaussian noise для каждой координаты NumPy RNG вне графа, преобразовать в `float32` tensor, сложить с проверенным выходом Actor в TensorFlow и ограничить сумму в `[-1,1]`. Доверяем штатному NumPy Generator и ограничениям конфигурации: отдельные проверки noise и суммы не выполняются; принимается практически несущественный остаточный риск неконечности при генерации/конвертации шума. При `explore=False` RNG не расходуется, доверяем диапазону `tanh` без дополнительного normalized clipping. Применить общий `_scale_action()`, удалить только batch-измерение и вернуть конечный NumPy `float32` вектор `(action_dim,)` в реальных границах среды (включая случай `action_dim=1`). Никакого update или изменения весов. Расписания exploration noise не входят в MVP.
+**`select_action(observation, *, explore)`**: вход — один вектор `(observation_dim,)` с вещественными/целочисленными числовыми значениями, конечными после преобразования в `float32`; `explore` — логическое значение. Некорректные формы не исправляются через произвольный reshape. Добавить batch dimension, выполнить прямой вызов Actor с `training=False` (не `predict()`); форма гарантирована архитектурой и тестами. Проверить конечность непосредственно выхода Actor в обоих режимах. При `explore=True` сгенерировать отдельный Gaussian noise для каждой координаты NumPy RNG вне графа, преобразовать в `float32` tensor, сложить с проверенным выходом Actor в TensorFlow и ограничить сумму в `[-1,1]`. Доверяем штатному NumPy Generator и ограничениям конфигурации: отдельные проверки noise и суммы не выполняются; принимается практически несущественный остаточный риск неконечности при генерации/конвертации шума. При `explore=False` RNG не расходуется, доверяем диапазону `tanh` без дополнительного normalized clipping. Применить общий ActionScaler, удалить только batch-измерение и вернуть конечный NumPy `float32` вектор `(action_dim,)` в реальных границах среды (включая случай `action_dim=1`). Никакого update или изменения весов. Расписания exploration noise не входят в MVP.
 
 **`store_transition(...)`**: делегирует `ReplayBuffer.add(...)`, отдельно проверяет принадлежность переданного фактически выполненного действия исходным action bounds. Нельзя обрезать/исправлять чужое действие при записи, поскольку reward и next observation относятся к реальному переходу. Проверки форм, типов, конечности и флагов остаются в Buffer; в Agent допустимы минимальные проверки формы/типа action, необходимые для безопасного сравнения с bounds. Частичное дублирование здесь пока сохраняется; не переносить ответственность Buffer в Agent. Документированные нарушения входного контракта Buffer преобразуются в `AgentInputError` с сохранением причины; непредвиденные ошибки не маскируются. Метод не запускает sampling или обучение.
 
@@ -434,7 +434,7 @@ y = rewards + gamma * (1 - terminated) * q_target
 
 После успешной пары Critic updates (включая обязательные численные проверки) увеличить `_update_count` на 1. Если `_update_count % policy_delay == 0`, выполнить Actor update, затем soft updates всех трёх target-сетей. При `policy_delay=2` это второй, четвёртый и последующие чётные успешные Critic updates; при `policy_delay=1` — каждый. Не считать отдельные Adam updates и вызовы при недостатке опыта.
 
-**Actor:** используется `obs` того же batch и уже обновлённый Critic 1. В одном обычном `tf.GradientTape`: Actor forward (`training=True`) → `_scale_action()` → Critic 1 forward (`training=False`) → `actor_loss = -tf.reduce_mean(q_values)`. Без повторного sampling, exploration/target noise, `next_obs` или дополнительного clipping `tanh`-выхода. Градиент запрашивается только по переменным Actor и применяется только его Adam после проверки; Critic не замораживается временно и его веса не изменяются. Нельзя преобразовывать промежуточные действия в NumPy или использовать `stop_gradient` на пути Actor → scale → Critic → loss. Масштабирование входит в цепное дифференцирование автоматически. Проверить конечность выхода Actor и actor loss; в graph гарантировать завершение этих проверок до Adam, не включая проверенный tensor в дифференцируемый путь; отдельная проверка выхода Critic 1 перед редукцией не нужна. Проверенный tensor не подставлять в дифференцируемый путь вместо исходного (6.7.6).
+**Actor:** используется `obs` того же batch и уже обновлённый Critic 1. В одном обычном `tf.GradientTape`: Actor forward (`training=True`) → ActionScaler.scale() → Critic 1 forward (`training=False`) → `actor_loss = -tf.reduce_mean(q_values)`. Без повторного sampling, exploration/target noise, `next_obs` или дополнительного clipping `tanh`-выхода. Градиент запрашивается только по переменным Actor и применяется только его Adam после проверки; Critic не замораживается временно и его веса не изменяются. Нельзя преобразовывать промежуточные действия в NumPy или использовать `stop_gradient` на пути Actor → scale → Critic → loss. Масштабирование входит в цепное дифференцирование автоматически. Проверить конечность выхода Actor и actor loss; в graph гарантировать завершение этих проверок до Adam, не включая проверенный tensor в дифференцируемый путь; отдельная проверка выхода Critic 1 перед редукцией не нужна. Проверенный tensor не подставлять в дифференцируемый путь вместо исходного (6.7.6).
 
 **Soft updates:** после успешного Actor update выполнить для Actor и обоих Critics `target_weight.assign((1 - tau) * target_weight + tau * source_weight)` по соответствующим `model.weights` через `zip(..., strict=True)`. Начальное соответствие количества, порядка и форм обеспечивается клонированием и тестами; структура сетей не изменяется. Не использовать NumPy-копии, Adam или GradientTape. Не выполнять отдельную `_assert_finite()` после soft update: при конечных исходных весах и `tau` в `[1e-6, 1]` операция является выпуклой комбинацией в точной арифметике. В Basic конечность исходных весов после Adam не проверяется, поэтому возможно распространение неконечного состояния в targets. Остаточный риск переполнения вследствие округления float32 принят для MVP; проверки при последующем Bellman target могут выявить численные последствия, но не гарантируют немедленного обнаружения. `tau=1` соответствует полному копированию значений. Source weights остаются неизменными.
 
@@ -442,7 +442,7 @@ y = rewards + gamma * (1 - terminated) * q_target
 
 Публичный `update() -> dict[str, float] | None` координирует readiness, sampling/конвертацию, Bellman target, оба Critic updates, счётчик, delayed Actor/target updates и формирование результата. Успешный вызов возвращает ровно `critic_1_loss`, `critic_2_loss` и дополнительно `actor_loss` **только если Actor update выполнен**. Значения — конечные Python `float` (losses, использованные при соответствующей оптимизации); не возвращать отсутствующий `actor_loss` как `None`, `NaN`, ноль или последнее значение. `update_count` не является loss-метрикой. `None` означает исключительно недостаток transitions, не ошибку. Trainer должен поддерживать переменный набор метрик; episode reward/length и другие training metrics принадлежат 1.6.
 
-Существенные границы приватных операций: `_scale_action`, `_compute_bellman_target`, `_compute_critic_gradients` (общий для двух Critics), `_update_critics` (координация проверок и двух Adam), `_update_actor`, `_soft_update`, `_update_target_networks`. Отдельный `_compute_actor_gradients` не нужен. Python `update()` остаётся координатором; в 1.8 вычисления организуются в три графовых участка, RNG и управляющее состояние остаются снаружи (6.7.8). Не создавать дополнительные типы или модули ради гипотетической оптимизации.
+Существенные границы вычислений: ActionScaler.scale(), `_compute_bellman_target`, `_compute_critic_gradients` (общий для двух Critics), `_update_critics` (координация проверок и двух Adam), `_update_actor`, `_soft_update`, `_update_target_networks`. Отдельный `_compute_actor_gradients` не нужен. Python `update()` остаётся координатором; в 1.8 вычисления организуются в три графовых участка, RNG и управляющее состояние остаются снаружи (6.7.8). Не создавать дополнительные типы или модули ради гипотетической оптимизации.
 
 #### 6.7.6. Численные проверки и исключения
 
@@ -482,9 +482,7 @@ RLSystemError
 
 #### 6.7.7. Переиспользование валидации
 
-Не выделять `_internal/validation.py` в текущем MVP: дублирование проверок и преобразований NumPy в Agent и ReplayBuffer не оправдывает отдельную абстракцию. Вернуться к вопросу при появлении реальных новых потребителей или росте дублирования. Training/Orchestrator не повторяют эту логику. Для числовых массивов ReplayBuffer, Environment и Agent использовать `dtype.kind in ("i", "u", "f")`, исключая в частности `timedelta64`; `np.issubdtype(..., np.integer)` для этой цели недостаточно.
-
----
+В 2.2 выделяем общий механизм подготовки числовых данных `agents/validation.py` (6.11): потребители Agent, ReplayBuffer и независимый inference. Не вводим `_internal/`, универсальные валидаторы или классы только для namespace. Существующие границы и гарантии обучения сохраняются; Trainer/Orchestrator не повторяют эту логику. Для числовых массивов использовать `dtype.kind in ("i", "u", "f")`, исключая `timedelta64`.
 
 #### 6.7.8. Графовое исполнение TD3Agent — реализованный контракт
 
@@ -515,14 +513,14 @@ RLSystemError
 `rl_system/training.py`: один конкретный класс `Trainer`, без BaseTrainer, Singleton, собственного Environment ABC или универсальных менеджеров. Управляет последовательным процессом обучения off-policy агента в поддерживаемой Gymnasium-среде; не импортирует TensorFlow/Keras, конкретный TD3 или его конфигурацию. Публичный контракт:
 
 ```python
-Trainer(env: gym.Env, agent: OffPolicyAgent, config: TrainingConfig)
+Trainer(env: gym.Env, agent: OffPolicyAgent, config: TrainingConfig, checkpoint_callback: Callable[[int], None])
 # единственная публичная операция экземпляра
 train() -> TrainingResult
 ```
 
 Environment и Agent уже созданы и совместимы; передаются извне, в 1.7 их подготавливает Orchestrator. Trainer не создаёт их, не читает `EnvironmentSpec`, ReplayBuffer или `RunConfig`, не повторяет валидацию компонентов. Экземпляр одноразовый: `_has_started` устанавливается до первого запуска, повторный вызов (даже после ошибки) отклоняется `RuntimeError` до блока обработки ошибок. Для нового Run — новый комплект компонентов. Нет pause/resume, публичных методов отдельного шага/эпизода или getters метрик.
 
-Постоянные поля: зависимости `_env`, `_agent`, `_config` и `_has_started`. Счётчики, observations, накопители, списки метрик, временные отметки и границы отчётов преимущественно локальны в `train()`. Длины списков допустимо использовать вместо дублирующих счётчиков. Не вводить TrainingState заранее; приватная декомпозиция уточняется по реальному коду (кандидаты `_initialize_environment`, `_build_result`, `_report_progress`, `_summarize_update_metrics`). Среду закрывает владелец через `try/finally`, не Trainer и не `__del__()`.
+Постоянные поля: зависимости `_env`, `_agent`, `_config`, обязательный checkpoint callback и `_has_started`. Счётчики, observations, накопители, списки метрик, временные отметки и границы отчётов преимущественно локальны в `train()`. Длины списков допустимо использовать вместо дублирующих счётчиков. Не вводить TrainingState заранее; приватная декомпозиция уточняется по реальному коду (кандидаты `_initialize_environment`, `_build_result`, `_report_progress`, `_summarize_update_metrics`). Среду закрывает владелец через `try/finally`, не Trainer и не `__del__()`.
 
 #### 6.8.2. TrainingConfig и ProgressConfig
 
@@ -536,6 +534,7 @@ Environment и Agent уже созданы и совместимы; переда
 | `learning_starts` | `int`, `[1, total_steps]` |
 | `train_frequency` | `int >= 1` |
 | `gradient_steps` | `int >= 1` |
+| `checkpoint_interval` | обязательный строгий `int >= 1`, environment steps; baseline 5000; без связи с другими полями |
 | `progress` | `ProgressConfig` |
 
 Warm-up и начало запросов update независимы. Нет связи `learning_starts >= batch_size` или `learning_starts >= warmup_steps`; готовность опыта принадлежит Agent. Не вводить произвольные верхние границы вычислительных параметров. `gradient_steps` — максимум вызовов `agent.update()` в одной серии, а не число Adam steps. При готовности Agent установившееся отношение запросов к env steps (UTD) равно `gradient_steps / train_frequency`; это также гиперпараметр обучения, не только производительности.
@@ -588,6 +587,8 @@ training:
 6. Если эпизод завершён и остались шаги — `env.reset()`; иначе использовать `next_obs` для продолжения. Reset после последнего шага не выполнять. Последний шаг подчиняется обычному расписанию updates. Не продолжать до конца эпизода сверх `total_steps`, не устанавливать искусственный `truncated=True` из-за исчерпания бюджета.
 
 На успехе ровно `total_steps` обработанных переходов. Незавершённый эпизод отдельно отражается в результате. При ошибках счётчики отражают зафиксированные операции, а не номер попытки (6.8.6). Trainer не вводит собственный max_episode_steps и не переопределяет различие terminated/truncated для Bellman bootstrap.
+
+**Checkpoints (2.2).** Trainer после всех предусмотренных updates текущего environment step и фиксации доступных метрик, до следующего шага/reset, синхронно вызывает обязательный `checkpoint_callback(global_step)` при `global_step % checkpoint_interval == 0 or global_step == total_steps`. Отсчёт от начала Training, не от warm-up/learning_starts; допускаются checkpoints до первых updates. Интервал больше бюджета даёт только финальную попытку; совпадение периодической и финальной — один вызов, без retry. Trainer не знает Keras, Storage, run_id, результат сохранения или файловые ошибки. Не инициировать дополнительную попытку после ошибки Training или Ctrl+C. Неожиданные ошибки callback и KeyboardInterrupt проходят существующую обработку Training. Продолжительность и throughput включают синхронное сохранение; отдельные метрики сериализации не вводить.
 
 #### 6.8.4. Метрики и результат
 
@@ -672,9 +673,11 @@ class Orchestrator:
 2. `keras.utils.set_random_seed(config.training.seed)` один раз до создания Environment и Agent (Python/NumPy/Keras и используемый backend). Прямой импорт TensorFlow и TD3-specific вычисления в Orchestrator не нужны; отдельный SeedManager/backend abstraction не вводится.
 3. `make_environment(config.environment)` → env и spec. С этого момента Orchestrator владеет env.
 4. `make_agent(config.algorithm, spec, seed=config.training.seed)` → agent и параметры.
-5. `Trainer(env, agent, config.training)`.
-6. Effective config (6.3) и EnvironmentMetadata (6.9.4).
-7. Генерация UUID4 и created_at, формирование начального RunResult со статусом running, вызов `save_run_result(..., overwrite=False)` (6.10, 7.2); только после успеха — `trainer.train()`.
+5. Подготовить effective config и EnvironmentMetadata, UUID4, created_at и локальную пустую коллекцию `checkpoint_results`.
+6. Создать вложенную функцию `_save_checkpoint(global_step: int) -> None`, связывающую Agent, Storage, run_id и историю попыток; передать её обязательным callback в Trainer. Не сохранять текущий Run в полях Orchestrator.
+7. `storage.create_run(run_id)`; затем начальный RunResult со статусом running через `save_run_result(result)`; только после успеха — `trainer.train()`.
+
+**Callback:** получить `agent.get_checkpoint_models()` вне обработчика ошибок записи; вызвать `storage.save_checkpoint(run_id, global_step, models)`. Только ожидаемый `StorageCheckpointWriteError` фиксировать как неуспешную попытку с ErrorInfo и диагностикой в stderr, затем нормально возвращаться в Trainer. При успехе добавить успешный CheckpointResult. Неожиданные исключения и Ctrl+C не поглощать. История локальна для Run и передаётся в начальный (пустой список) и итоговый RunResult; не переписывать JSON после каждого checkpoint. Прерванная до завершения операция может не иметь записи в истории; ранее опубликованные модели сохраняются.
 
 Локальные RNG Agent и seeding среды/action space в Trainer сохраняют свои ранее установленные контракты; Orchestrator не повторяет их. Не добавлять обязательные `clear_session()`/`gc.collect()` без выявленной проблемы. Успешно полученную среду закрывает Orchestrator даже при последующей предстартовой ошибке; при ошибке самой Environment Factory действует её собственный контракт. Не изменять Trainer, Configuration, Environment и RL Core ради композиции без конкретной причины.
 
@@ -700,11 +703,11 @@ RLSystemError
     └── RunFinalizationError         
 ```
 
-Существующие имена/ветви не переименовывать (схема сокращена). `RunFinalizationError(message: str, result: RunResult)` сохраняет ссылку `self.result` без копирования; аннотация через TYPE_CHECKING/отложенную аннотацию, без циклического импорта. Используется, если Training завершён штатно, но обязательная финализация (close или экспорт) не удалась. Первое исключение финализации становится cause, дополнительные — notes. Статус Training остаётся `completed`. При ранее возникшей ошибке запуска/Training не оборачивать её ещё раз: исходное исключение остаётся главным. RunFinalizationError позволяет программному потребителю получить результаты в памяти, но CLI не занимается альтернативным экспортом. Нет retry/rollback, гарантий спасения данных при недоступной ФС, повторном Ctrl+C или внезапной гибели процесса. При `StorageCreationError` от первоначального сохранения Run данным вызовом не зарегистрирован: Training не начинать, закрыть среду, итоговую запись не выполнять. При `StorageWriteError` от первоначального сохранения директория уже создана: Training не начинать, статус failed, закрыть среду, один раз попытаться записать итоговую диагностику с `overwrite=True`, распространить первичную ошибку. При известной регистрации итоговая запись всегда с `overwrite=True`; реакция Orchestrator определяется общей категорией исключения, не форматом JSON (6.10, 7.4).
+Существующие имена/ветви не переименовывать (схема сокращена). `RunFinalizationError(message: str, result: RunResult)` сохраняет ссылку `self.result` без копирования; аннотация через TYPE_CHECKING/отложенную аннотацию, без циклического импорта. Используется, если Training завершён штатно, но обязательная финализация (close или экспорт) не удалась. Первое исключение финализации становится cause, дополнительные — notes. Статус Training остаётся `completed`. При ранее возникшей ошибке запуска/Training не оборачивать её ещё раз: исходное исключение остаётся главным. RunFinalizationError позволяет программному потребителю получить результаты в памяти, но CLI не занимается альтернативным экспортом. Нет retry/rollback, гарантий спасения данных при недоступной ФС, повторном Ctrl+C или внезапной гибели процесса. При ошибке `create_run()` Run не зарегистрирован данным вызовом: Training не начинать, закрыть среду, итоговую запись не выполнять. После успешного create_run ошибка начальной записи означает failed; Training не начинать, закрыть среду, один раз попытаться записать итоговую диагностику через тот же `save_run_result(result)` и распространить первичную ошибку. Ожидаемые ошибки checkpoint сами по себе не изменяют RunStatus и не являются RunFinalizationError; даже при отсутствии финальной модели штатный Training означает completed. История попыток включается в итоговую запись.
 
 #### 6.9.4. Структуры Run и metadata
 
-В `run.py` разместить `RunStatus = Literal["created", "running", "completed", "stopped", "failed"]` и TypedDict `EnvironmentMetadata`, `ErrorInfo`, `RunResult`. В runtime обычные словари; отдельный класс Run/state machine или глобальный модуль типов не нужны. Orchestrator и Storage импортируют общие контракты непосредственно из `run.py`; Storage не зависит от Orchestrator. Аннотационные зависимости по возможности не требуют runtime-импорта вычислительных компонентов.
+В `run.py` разместить `RunStatus = Literal["created", "running", "completed", "stopped", "failed"]` и TypedDict `EnvironmentMetadata`, `ErrorInfo`, `CheckpointResult`, `RunResult`. В runtime обычные словари; отдельный класс Run/state machine или глобальный модуль типов не нужны. Orchestrator и Storage импортируют общие контракты непосредственно из `run.py`; Storage не зависит от Orchestrator. Аннотационные зависимости по возможности не требуют runtime-импорта вычислительных компонентов.
 
 | Поле RunResult | Тип / семантика |
 |---|---|
@@ -716,8 +719,9 @@ RLSystemError
 | `training_result` | TrainingResult или None, полная/частичная история без копирования |
 | `error` | ErrorInfo или None, основная ошибка/прерывание |
 | `cleanup_error` | ErrorInfo или None, ошибка закрытия среды |
+| `checkpoint_results` | list[CheckpointResult], история завершённых попыток, изначально пустая |
 
-Только `created_at`; отдельные started_at/finished_at не нужны. Время обучения и throughput уже в TrainingResult. Не сохранять дублирующий seed, исходный YAML, Experiment ID, абсолютный путь к файлу, checkpoints/evaluation/tracking поля до соответствующих этапов. EnvironmentMetadata: `observation_dim: int`, `action_dim: int`, `action_low: list[float]`, `action_high: list[float]` из EnvironmentSpec (массивы в списки), `max_episode_steps: int | None` из `env.spec` при наличии; без сериализации всего Gymnasium EnvSpec/wrappers. ErrorInfo: `type: str`, `message: str`, `traceback: str`, стандартное форматирование traceback с цепочкой причин, не сериализация объекта исключения. Ошибка экспорта может быть недоступна в самом JSON, но сообщается через исключение/notes. Версии зависимостей и системные сведения пока не собираем: контролируемое окружение и фиксированный requirements.txt, CPU на текущем MVP; необходимость metadata оценить в Этапе 2, не обязательство.
+Только `created_at`; отдельные started_at/finished_at не нужны. Время обучения и throughput уже в TrainingResult. Не сохранять дублирующий seed, исходный YAML, Experiment ID, абсолютный путь к файлу, evaluation/tracking поля до соответствующих этапов. EnvironmentMetadata: `observation_dim: int`, `action_dim: int`, `action_low: list[float]`, `action_high: list[float]` из EnvironmentSpec (массивы в списки), `max_episode_steps: int | None` из `env.spec` при наличии; без сериализации всего Gymnasium EnvSpec/wrappers. ErrorInfo: `type: str`, `message: str`, `traceback: str`, стандартное форматирование traceback с цепочкой причин, не сериализация объекта исключения. CheckpointResult: `global_step: int`, `success: bool`, `error: ErrorInfo | None`; success означает успех всей операции сохранения, при частичном checkpoint False, error содержит причину; при успехе error=None. Не хранить отдельные результаты каждой модели, пути, timestamps или durations. Ошибка экспорта может быть недоступна в самом JSON, но сообщается через исключение/notes. Версии зависимостей и системные сведения пока не собираем: контролируемое окружение и фиксированный requirements.txt, CPU на текущем MVP; необходимость metadata оценить в Этапе 2, не обязательство.
 
 #### 6.9.5. Внутренняя декомпозиция
 
@@ -748,7 +752,7 @@ RunStatus и exit code различны: успешное обучение пр�
 
 #### 6.9.7. Финализация пакетов
 
-Публичный API модулей декларируется через `__all__`; таблица учитывает согласованные изменения 2.1:
+Публичный API модулей декларируется через `__all__`; таблица учитывает согласованные изменения 2.1–2.2:
 
 | Модуль | Публичные объекты (`__all__`) |
 |---|---|
@@ -756,10 +760,13 @@ RunStatus и exit code различны: успешное обучение пр�
 | `environment.py` | EnvironmentSpec, extract_environment_spec, make_environment |
 | `training.py` | EpisodeMetrics, UpdateMetrics, TrainingResult, Trainer |
 | `orchestrator.py` | Orchestrator |
-| `run.py` | RunStatus, EnvironmentMetadata, ErrorInfo, RunResult (2.1) |
+| `run.py` | RunStatus, EnvironmentMetadata, ErrorInfo, CheckpointResult, RunResult |
 | `storage.py` | LocalRunStorage (2.1) |
 | `exceptions.py` | Все предметные исключения |
 | `agents/base.py` | OffPolicyAgent |
+| `agents/action_scaler.py` | ActionScaler |
+| `agents/validation.py` | as_float32_array |
+| `agents/inference.py` | Две функции одиночного inference (имена уточнить в реализации) |
 | `agents/factory.py` | make_agent |
 | `agents/td3/config.py` | MLPConfig, TD3Config |
 | `agents/td3/agent.py` | TD3Agent |
@@ -774,39 +781,35 @@ RunStatus и exit code различны: успешное обучение пр�
 
 ---
 
-### 6.10. Local Run Storage — контракт подфазы 2.1
+### 6.10. Local Run Storage — актуальный контракт 2.1–2.2
 
-Самостоятельный конкретный класс `LocalRunStorage` в `rl_system/storage.py`, без ABC/Protocol, Factory, DI-инфраструктуры, универсального backend или отдельного пакета Storage. Постоянное состояние — корневая директория, не текущий Run, кеш, реестр или активная сессия. Компонент пригоден для независимого чтения после завершения исходного процесса; Orchestrator создаёт собственный экземпляр, но не является обязательным посредником для других сценариев.
+Конкретный LocalRunStorage в `rl_system/storage.py`, без ABC/Protocol, Factory, DI, универсального backend или отдельного пакета. Постоянное состояние — абсолютный корень, не текущий Run, кеш или реестр. Независимое чтение без Orchestrator. Storage — поддерживающий компонент, не самостоятельный продукт; добавлять операции по реальным потребностям Training/Evaluation/Visualization.
 
 ```python
 class LocalRunStorage:
-    def __init__(self, runs_dir: str | Path = "runs") -> None:
-        ...
-
-    def save_run_result(self, result: RunResult, *, overwrite: bool = False) -> Path:
-        ...
-
-    def load_run_result(self, run_id: str) -> RunResult:
-        ...
+    def __init__(self, runs_dir: str | Path = "runs") -> None: ...
+    def create_run(self, run_id: str) -> Path: ...
+    def save_run_result(self, result: RunResult) -> Path: ...
+    def load_run_result(self, run_id: str) -> RunResult: ...
+    def save_checkpoint(self, run_id: str, global_step: int,
+                        models: dict[str, keras.Model]) -> Path: ...
+    def load_checkpoint_model(self, run_id: str, global_step: int,
+                              model_name: str) -> keras.Model: ...
 ```
 
-**Инициализация.** `Path(runs_dir).absolute()` фиксирует область хранения относительно CWD на момент создания объекта. Создать только корневую директорию (`mkdir(parents=True, exist_ok=True)`), в том числе при создании для чтения; не удалять существующие данные. Не выполнять предварительные exists/is_dir/permission/free-space checks. Успех конструктора устанавливает первоначальный инвариант существования корня; последующие изменения ФС обнаруживаются реальными операциями. `runs_dir` остаётся техническим параметром, не частью YAML/effective config.
+**Инициализация.** `Path(runs_dir).absolute()` фиксирует CWD; создать только корень (`mkdir(parents=True, exist_ok=True)`), в том числе при чтении, не удалять существующие данные. Не выполнять предварительные exists/is_dir/permission/free-space checks. Корень — технический параметр, не YAML.
 
-**Сохранение.** Идентификатор берётся из доверенного RunResult без повторной валидации. Orchestrator генерирует UUID4 и created_at и определяет статус; Storage отображает идентификатор на путь. Возвращаем абсолютный Path итогового файла для вызывающего API/диагностики. Не вводим отдельные публичные create_run/get_run_dir/list_runs, поиск, фильтрацию или операции произвольного файлового доступа.
-
-| Исходное состояние | overwrite=False | overwrite=True |
-|---|---|---|
-| Директория Run отсутствует | Создать уникальную директорию и записать JSON | StorageJSONWriteError, не создавать директорию |
-| Директория есть, JSON отсутствует | StorageRunCreationError | Записать JSON |
-| Директория и JSON существуют | StorageRunCreationError, не менять данные | Атомарно заменить JSON |
-
-При `overwrite=False` создать директорию Run с `exist_ok=False`; если создание не удалось, не переходить к записи. После успешного создания директория считается зарегистрированной и не удаляется при отказе записи. `overwrite=True` не регистрирует новый Run, не требует существования итогового JSON и не нуждается в отдельной проверке существования директории перед открытием временного файла. При ожидаемых отказах первоначальной операции `StorageCreationError` означает отсутствие регистрации данным вызовом; `StorageWriteError` означает, что директория успешно создана, но запись не удалась. Это позволяет Orchestrator сохранить политику финализации (6.9.3). Параллельная запись в один Run и намеренная подмена локальной ФС не поддерживаются.
+**Регистрация.** `create_run()` доверяет UUID4 от Orchestrator, создаёт уникальную директорию Run с `exist_ok=False`, затем `checkpoints/`. Возвращает абсолютный Path Run. При частичном отказе создания структуры — best-effort cleanup только собственных созданных объектов; не удалять чужой Run при коллизии, не маскировать первопричину. Успех означает создание всей предусмотренной структуры; при отказе Training не запускается. В будущих подфазах здесь же создавать предусмотренные evaluations/ и plots/, заранее их не создавать. `save_run_result()` не создаёт директорий и не имеет overwrite: записывает JSON в зарегистрированный Run, заменяя предыдущий файл при наличии. При отсутствии директории — ошибка записи без mkdir; после отказа JSON зарегистрированный Run остаётся.
 
 **Запись JSON.** UTF-8, временный файл `training_result.json.tmp` в той же директории, `json.dump(result, file, ensure_ascii=False, indent=2, allow_nan=False)`, закрытие временного файла, затем `Path.replace()` итогового. Не формировать полный JSON в памяти, не открывать существующий итоговый файл на перезапись. При обычном отказе новой записи предыдущий корректный итоговый файл сохраняется, если замена не состоялась; временный файл удаляется по возможности без маскировки первопричины. Не вводить backup, fsync, retries, блокировки или транзакции между файлами.
 
 **Чтение.** Проверить только внешний аргумент `run_id`: каноническое строковое представление UUID4 (версия 4, стандартное представление с дефисами и нижним регистром, RFC-вариант; не принимать альтернативные представления и произвольные пути). Затем прочитать `training_result.json` в UTF-8 и десериализовать через `json.load(..., parse_constant=...)`, отклоняя нестандартные литералы `NaN`, `Infinity`, `-Infinity`. Проверяем техническую возможность чтения и формат JSON, не схему RunResult. Не проверяем поля, типы, счётчики, совпадение ID в файле с директорией, конечность всех десериализованных чисел (например, допустимое JSON-число `1e400` может стать inf). TypedDict не выполняет runtime-валидацию; содержимому штатно сохранённых файлов на Этапе 2 доверяем. Старые форматы не поддерживаем специально, не мигрируем и не удаляем автоматически. Валидация данных и миграции — открытые вопросы Этапа 4.
 
-**Исключения.** Классификация по нарушенным контрактам/операциям с детализацией формата, в `exceptions.py`:
+**Checkpoints.** Адресация `(run_id, global_step)`, директория `checkpoints/<global_step>/` (обычная десятичная строка). Agent передаёт упорядоченный словарь `actor`, `critic_1`; Storage не знает состав конкретного алгоритма. Сохранение доверяет внутренним аргументам и не проверяет UUID, шаг, имена, непустоту словаря, типы/структуру/веса моделей. Создаёт только директорию конкретного шага (`exist_ok=False`), не родительские директории. Повторная запись того же шага, включая частичный/пустой checkpoint, отклоняется без изменений. Последовательно вызвать `model.save()` во временный файл `<model_name>.tmp.keras` в этой директории, затем опубликовать конечный `<model_name>.keras` переименованием/заменой в пределах новой директории. Атомарность на уровне отдельной модели, не checkpoint целиком; при первом ожидаемом отказе остановить операцию, удалить текущий временный файл по возможности, не удалять ранее опубликованные модели; оставшиеся модели не сохранять. При отказе Actor Critic не записывается; при отказе Critic Actor остаётся доступен. Директория может быть пустой/частичной, временный файл может остаться при аварии или отказе очистки. Успех всей операции возвращает абсолютный Path директории шага. Нет retries, overwrite, конкурентной записи, fsync, восстановления или гарантий при отключении питания. Не вводить обязательную общую абстракцию атомарной записи; небольшой приватный helper допустим при реальном совпадении контрактов.
+
+**Загрузка модели.** Общий приватный статический `_validate_run_id()` используется обоими load-методами. Проверить тип `global_step` (`type(...) is int`, без bool), не проверять положительность, расписание или бюджет. Проверить безопасное имя модели без расширения и компонентов пути, полный match `[a-z][a-z0-9_]*`, исключая зарезервированные имена файлов Windows. Невалидный шаг/имя — StorageInputError; UUID — существующий StorageInvalidRunIdError. После адресации сразу вызвать `keras.saving.load_model(path, compile=False, safe_mode=True)`; не выполнять предварительные проверки существования, не проверять другие модели, RunResult или checkpoint_results, структуру/веса загруженной сети. Загрузка отдельной опубликованной модели допустима из частичного checkpoint и после аварии до итогового JSON. Общая metadata читается отдельно из RunResult. Не вводить отдельную metadata checkpoint, list_checkpoints, list_models, latest/best, загрузку всего checkpoint или произвольные файловые API. Список шагов при необходимости обсуждается в 2.3. Keras — принятая зависимость; аннотации через TYPE_CHECKING/отложенные аннотации, runtime-импорт для загрузки локально внутри метода, чтобы JSON-операции не загружали TF. `safe_mode=True` не означает безопасную загрузку недоверенных моделей; поддерживаются собственные артефакты.
+
+**Исключения** в `exceptions.py`:
 
 ```text
 RLSystemError
@@ -817,22 +820,22 @@ RLSystemError
     ├── StorageCreationError
     │   └── StorageRunCreationError
     ├── StorageReadError
-    │   └── StorageJSONReadError
+    │   ├── StorageJSONReadError
+    │   └── StorageCheckpointReadError
     └── StorageWriteError
-        └── StorageJSONWriteError
+        ├── StorageJSONWriteError
+        └── StorageCheckpointWriteError
 ```
 
-| Граница отказа | Исключение |
-|---|---|
-| Инициализация корня, OSError | StorageInitializationError |
-| Создание директории Run, OSError (включая FileExistsError) | StorageRunCreationError |
-| Нарушение внешнего контракта UUID4 | StorageInvalidRunIdError |
-| Чтение JSON, OSError, UnicodeDecodeError, JSONDecodeError, ValueError обработчика parse_constant | StorageJSONReadError |
-| Сериализация (TypeError/ValueError от сериализатора), файловая запись/replace (OSError) | StorageJSONWriteError |
+Инициализация корня — StorageInitializationError (OSError); регистрация всей структуры Run — StorageRunCreationError (OSError, включая коллизию); JSON read — StorageJSONReadError (OSError, UnicodeDecodeError, JSONDecodeError, ValueError parse_constant), JSON write — StorageJSONWriteError (TypeError/ValueError сериализации, OSError записи/replace). CheckpointWriteError охватывает создание директории шага, коллизию, ожидаемые ошибки сериализации, записи и публикации; CheckpointReadError — ожидаемые ошибки доступа/десериализации модели. Точный набор исключений Keras определить при реализации по фактическому API и воспроизводимым отказам, перехватывать только на соответствующей границе; не скрывать ошибки собственного кода широким except Exception и не поглощать KeyboardInterrupt. Сохранять cause, контекст операции/ID/пути/имени модели; ошибки очистки не маскируют первопричину. Отдельных NotFound/Collision/InvalidCheckpointInput/Serialization классов не вводить.
 
-Выбрасывать наиболее конкретное исключение с контекстом операции, ID и путём, где применимо; сохранять исходную причину через `raise ... from exc`. JSONRead/WriteError охватывают операцию целиком, не только кодирование/декодирование. InitializationError только в конструкторе; CreationError — создание нового пространства хранения после инициализации. Не вводить отдельные NotFound/Collision и ошибки будущих форматов заранее. Не оборачивать весь метод в `except Exception`; неожиданные программные ошибки и KeyboardInterrupt не преобразовывать. Специальная гарантия финализации при неизвестном факте регистрации после неожиданного исключения или Ctrl+C вне Training не требуется. При обычной ошибке очистки временного файла первопричина сохраняется. Множественное наследование пока не используется.
+### 6.11. Общие вычислительные механизмы и независимый inference (2.2)
 
-**Расширение.** Предварительная модель размещения будущих артефактов — 8.1. Независимые сценарии Training, Evaluation и Visualization используют одну точку входа CLI; собственная координация по необходимости, без обязательного единого Orchestrator для всех сценариев. Точные контракты команд, сохранения policy, Evaluation и графиков определяются в 2.2–2.4; не предоставлять прямые файловые операции остальным компонентам вместо высокоуровневого API. Особенности библиотечных API, требующих Path/файловый объект, согласуются там же.
+**Валидация:** `agents/validation.py`, одна функция `as_float32_array(value: Any, shape: tuple[int, ...], name: str, *, error_cls: type[RLSystemError], copy: bool = True) -> np.ndarray`. `np.asarray`, строгое равенство shape, `dtype.kind in ("i", "u", "f")`, преобразование `astype(np.float32, copy=copy)` под `np.errstate(over="ignore", invalid="ignore")`, проверка конечности после конвертации. Ошибки TypeError/ValueError/OverflowError преобразуются в переданный класс с диагностикой и cause. Класс ошибки обязательный, доверенный, без runtime-проверки. Agent/inference используют copy=False (не гарантия отсутствия копии), Buffer — copy=True для векторов, reward shape=(), copy=False, скаляр извлекается `[()]` как np.float32. Flags terminated/truncated остаются в Buffer. Не валидировать reward отдельно в Evaluation; сохранять существующие публичные гарантии обучения и Buffer. Согласовать фактический класс исключения Buffer по исходникам, не вводить новую ветку без необходимости (см. примечание в 13.2).
+
+**ActionScaler:** `agents/action_scaler.py`, самостоятельный класс, перенос существующих параметров и вычислений из TD3Agent (§6.7.2), однократная инициализация из action bounds, хранение TensorFlow-констант, прежние статические проверки и UnsupportedSpaceError. `scale()` — обычный метод без собственного tf.function, дифференцируемый, совместимый с существующими тремя графами. Никаких изменений математики, exploration, RNG, графовых границ или Strict/Basic. Не выделять общий Actor/Critic forward pass из Agent: обучающий и независимый пути имеют разные гарантии.
+
+**Inference:** `agents/inference.py`, две небольшие функции одиночного deterministic Actor inference и Q inference; без классов Policy/Critic и без привязки к TD3 как алгоритму. Принимают модель и необходимые размеры/данные (Actor — заранее созданный ActionScaler). Подготовка входов общей валидацией, batch dimension 1, прямой вызов `training=False`, Actor scaling и возврат NumPy float32-вектора `(action_dim,)`, Critic принимает реальные observation/action и возвращает Python float. Не ограничивать Critic action bounds, не проверять выходы/веса/структуру загруженных моделей, не вводить exploration или Strict/Basic. Обычный eager, без новых графов; измерить реальную производительность в Evaluation 2.3, оптимизировать только при необходимости. Batch inference отложен. Точные сигнатуры и предметные ошибки inference уточнить по фактическому коду; AgentInputError допустимый кандидат. Policy Protocol/связывание аргументов (например partial/замыкание) и ошибки Evaluation проектируются в подфазе 2.3. Не проектировать SAC заранее.
 
 ---
 
@@ -842,7 +845,7 @@ RLSystemError
 
 - **Experiment** — логическая группа связанных запусков для исследования/сравнения; отдельный experiment_id и механизм группировки уточнить на Этапе 5 или 6, в 1.7 нет.
 - **Run** — конкретное выполнение обучения с зафиксированным effective config и seed. Концептуально Experiment содержит один или несколько Runs; пока Run существует самостоятельно.
-- **Checkpoint / Policy artifact** — сохранённая политика, принадлежащая конкретному Run и шагу обучения.
+- **Checkpoint / model artifact** — набор опубликованных моделей, принадлежащих конкретному Run и шагу обучения; частичный состав допустим.
 - **Evaluation** — отдельная операция оценки конкретного checkpoint конкретного Run; у одного checkpoint может быть несколько оценок с разными параметрами/seeds.
 - **Metric** — запись измерения с привязкой к Run и шагу/эпизоду или отдельной операции оценки.
 
@@ -852,14 +855,13 @@ RLSystemError
 
 ```text
 YAML → общая валидация → глобальный seeding
-  → Environment + Agent + Trainer → effective config + environment metadata
-  → UUID4 + created_at → save_run_result(overwrite=False)
-  → уникальный каталог Run (created) → начальный JSON (running)
-  → Training → completed / stopped / failed
-  → close Environment → save_run_result(overwrite=True) → Path или исходное исключение
+  → Environment + Agent + effective config + metadata + UUID4
+  → callback + Trainer → create_run(run_id) → начальный JSON (running)
+  → Training (checkpoint callbacks) → completed / stopped / failed
+  → close Environment → save_run_result(result) → Path или исходное исключение
 ```
 
-Run зарегистрирован после успешного создания `runs/<run_id>/` (`uuid4()`, строка; каталог с `exist_ok=False` создаёт Storage, корень подготовлен в его конструкторе). UUID не зависит от алгоритмического seed. Предстартовые ошибки до регистрации не создают Run; уже полученную среду закрыть. При StorageCreationError от первоначального сохранения Training не запускается и итоговая запись не предпринимается; при StorageWriteError Run зарегистрирован, возможна итоговая запись диагностики. `created` — кратковременное внутреннее состояние; отдельный JSON для него не нужен. Переход `running` и начальная запись предшествуют `trainer.train()`; `running` не гарантирует, что уже выполнен хотя бы один шаг.
+Регистрация успешна после создания всей предусмотренной структуры Run. UUID независим от seed. До регистрации при ошибке закрыть полученную среду без Training и итоговой записи; после регистрации ошибка начального JSON допускает одну итоговую попытку диагностики. `created` — внутреннее кратковременное состояние, отдельный JSON не нужен. Начальная запись предшествует Training и checkpoints.
 
 ### 7.3. Семантика состояний
 
@@ -871,7 +873,7 @@ Run зарегистрирован после успешного создани�
 | `stopped` | Выполнение прервано пользователем во время Training; специальные гарантии при прерывании регистрации/записи не предусмотрены. |
 | `failed` | Ошибка после регистрации до штатного завершения Training, включая неудачную начальную запись. |
 
-Переходы: created → running → completed/stopped/failed; после регистрации возможен created → failed. Терминальные состояния не возвращаются в running, новый запуск — новый Run. Статус обучения не зависит от успешности последующей финализации, Evaluation, tracking или Analysis. `running` на диске — последнее сохранённое состояние, не свидетельство живого процесса.
+Переходы: created → running → completed/stopped/failed; после регистрации возможен created → failed. Терминальные состояния не возвращаются в running, новый запуск — новый Run. Статус обучения не зависит от ожидаемых ошибок сохранения checkpoint, успешности последующей финализации, Evaluation, tracking или Analysis. completed не гарантирует полноту артефактов; переоценка семантики RunStatus на Этапе 4. `running` на диске — последнее сохранённое состояние, не свидетельство живого процесса.
 
 - **Evaluation**: концептуально `not_run / completed / failed`; при нескольких оценках статус относится к каждой операции.
 - **Tracking delivery**: концептуально `pending / synced / error`; точная схема позднее.
@@ -894,15 +896,11 @@ Evaluation и Analysis не являются обязательными синх
 
 Правила приоритета ошибок и передачи результата — 6.9.3; запись — 8.1. При успешном итоговом экспорте путь доступен в возвращённом Path или note исходного исключения. Если запись не удалась, предыдущая корректная версия остаётся по возможности. При недоступности ФС, гибели процесса, исчерпании памяти или повторном прерывании абсолютной гарантии сохранения нет.
 
-Checkpoints добавляются на Этапе 2 (при пользовательской остановке — по возможности); не реализованы на Этапе 1. Недоступность tracking не останавливает локальное обучение; Evaluation может быть повторена из сохранённого checkpoint без повторного Training.
+При Ctrl+C или ошибке Training дополнительный checkpoint не создаётся; остаются ранее опубликованные модели. Ожидаемые отказы checkpoint не останавливают Training; диагностика в консоли и RunResult. Недоступность tracking не останавливает локальное обучение; Evaluation может быть повторена из сохранённого checkpoint без повторного Training.
 
 ### 7.5. Политика сохранения модели
 
-**Обязательный MVP:** **model/policy checkpoint**, а не полное восстановление training state. Предпочтительный состав: сериализованная actor/policy (например, `.keras`) и **минимальные метаданные, необходимые для её корректного применения** — идентификаторы Run/checkpoint, размерности/порядок наблюдений, обработка наблюдений, масштабирование действий, relevant config/versions. Конкретный набор определяется при проектировании checkpoint в 2.2.
-
-Keras-модель может содержать архитектуру и веса, но **сама по себе не гарантирует** корректную интерпретацию наблюдений/действий или полное возобновление TD3-обучения. Сохранение состояния critics, optimizer, replay buffer и RNG для полноценного resume — отдельная отложенная задача.
-
-**Размещение:** checkpoints хранятся **локально на вычислительном ПК**; сервер хранит tracking-данные/metadata. Наличие файлов модели на VPS в MVP **не предполагается**.
+Обязательный MVP — Actor + Critic 1 в отдельных `.keras` файлах, не full training checkpoint. Первый Critic сохраняется для последующего анализа Q и связи с политикой; Critic 2, targets, оптимизаторы, ReplayBuffer, RNG и resume отложены. Обе модели обязательны для попытки, Actor сохраняется первым, частичный результат допустим. Интервал в environment steps от начала Training, обязательная финальная попытка без дублирования/retry; после Ctrl+C или ошибки Training не сохранять дополнительно. Не выбираем best checkpoint. Общие metadata и effective config из исходного RunResult, отдельный JSON не нужен. Независимое использование по 6.11; полноценная Evaluation в 2.3, исследования Q и full resume обсуждаются на Этапе 4 или следующем цикле MVP. Checkpoints локальны, VPS хранит tracking-данные, не модели.
 
 ---
 
@@ -921,9 +919,9 @@ runs/
     └── plots/                # 2.4
 ```
 
-В 2.1 создаются только корень, директория Run и единый JSON с RunResult (6.9.4); пустые каталоги будущих артефактов заранее не создаются. Evaluation хранится внутри исходного Training Run, может выполняться отдельно и повторно; внутренние форматы, идентификаторы и размещение артефактов определяются в соответствующих подфазах. Локальная БД и универсальное хранилище не нужны.
+В 2.2 create_run() создаёт Run и checkpoints/, будущие каталоги добавляются только в соответствующих подфазах. В checkpoints/ отдельные директории числовых шагов с actor.keras и critic_1.keras (возможен частичный состав). Evaluation хранится внутри исходного Training Run, может выполняться отдельно и повторно; внутренние форматы, идентификаторы и размещение артефактов определяются в соответствующих подфазах. Локальная БД и универсальное хранилище не нужны.
 
-Две записи Training RunResult: до Training — running, effective config/metadata, `training_result`, `error`, `cleanup_error` равны None; после завершения — итоговый статус, полный/доступный частичный TrainingResult и диагностика. Отдельный JSON для created не нужен. Запись и независимое чтение выполняются LocalRunStorage по 6.10; жизненные циклы будущих checkpoints, Evaluation и графиков не привязаны к двум записям RunResult.
+Две записи Training RunResult: до Training — running, effective config/metadata, `training_result`, `error`, `cleanup_error` равны None, `checkpoint_results` пуст; после завершения — итоговый статус, полный/доступный частичный TrainingResult и диагностика. Отдельный JSON для created не нужен. Запись и независимое чтение выполняются LocalRunStorage по 6.10; жизненные циклы checkpoints, Evaluation и графиков не привязаны к двум записям RunResult; история попыток хранится в RAM до итоговой записи, опубликованные модели доступны независимо от неё.
 
 При внезапной гибели процесса или ошибке итоговой записи может остаться начальный JSON со статусом running и временный файл. История метрик в RAM до итоговой записи; гарантии спасения ещё не записанных данных отсутствуют. Heartbeat, восстановление незавершённых Run, постепенное сохранение/освобождение метрик, файловые логи и полные траектории не входят в Этап 2. Initial observation включается в эпизодические данные по 6.8.4; для Evaluation также предусматривается initial observation. Экспорт не переносить в Trainer/CLI.
 
@@ -985,6 +983,9 @@ continuous-action-rl-system/
 │       ├── agents/
 │       │   ├── __init__.py
 │       │   ├── base.py        # общий контракт Agent
+│       │   ├── action_scaler.py # 2.2
+│       │   ├── validation.py    # 2.2
+│       │   ├── inference.py     # 2.2
 │       │   ├── factory.py
 │       │   └── td3/
 │       │       ├── __init__.py
@@ -1023,6 +1024,9 @@ continuous-action-rl-system/
 │   │   │   ├── ...                         # существующие smoke-тесты 1.0
 │   │   │   └── agents/
 │   │   │       ├── test_factory.py         # 1.7
+│   │   │       ├── test_action_scaler.py
+│   │   │       ├── test_validation.py
+│   │   │       ├── test_inference.py
 │   │   │       └── td3/
 │   │   │           ├── test_replay_buffer.py
 │   │   │           ├── test_config.py
@@ -1102,7 +1106,7 @@ continuous-action-rl-system/
 **Тестовая стратегия 1.7:** проверяем композицию и собственные контракты, не повторяем тесты TD3/Trainer или стандартной библиотеки. Для unit — monkeypatch и небольшие test doubles, реальная временная директория `tmp_path` для JSON; без production DI.
 
 - `unit/agents/test_factory.py`: валидный TD3, передача spec/seed/специализированной модели, JSON-compatible snapshot, неизвестный алгоритм, ValidationError → InvalidConfigError с cause, ошибка конструктора не маскируется, исходный config не мутируется. Подменять конструктор, но использовать реальную валидацию; не повторять диапазоны TD3Config.
-- `unit/test_orchestrator.py`: порядок подготовки/seeding, передача зависимостей, effective config, metadata, создание Storage, начальная запись до train(), итоговый Path, закрытие среды и повторные последовательные runs. Предстартовые ошибки load/env/agent/trainer и создания Run: не запускать Training, закрыть полученную среду, не выполнять итоговую запись при отсутствии регистрации. Сценарии Storage и финализации актуализированы в стратегии 2.1 ниже.
+- `unit/test_orchestrator.py`: порядок подготовки/seeding, передача зависимостей, effective config, metadata, создание Storage, начальная запись до train(), итоговый Path, закрытие среды и повторные последовательные runs. Предстартовые ошибки load/env/agent/trainer и создания Run: не запускать Training, закрыть полученную среду, не выполнять итоговую запись при отсутствии регистрации. Сценарии Storage и финализации актуализированы в стратегии 2.1–2.2 ниже.
 - `unit/test_cli.py`: подменить Orchestrator, вызвать main(argv), проверить передачу пути, коды 0/1/130, предметную/неожиданную ошибку и оба вида прерывания; отсутствующий --config → SystemExit(2). Семантика stdout/stderr, диагностические notes и traceback без посимвольного сравнения и тестирования самого print.
 - `integration/test_orchestrator_pendulum.py`: реальный публичный run() от YAML до итогового JSON; небольшие сети/бюджет, например параметры интеграции 1.6 (24 шага, 22 updates, 2 завершённых эпизода, partial length=4, TimeLimit=10). Проверить именно композицию, config/metadata/артефакт и согласованность доступного результата, не повторять тестирование самого Trainer.train() и RL-математики. Без требований к сходимости.
 - `e2e/test_cli.py`: отдельный процесс `subprocess.run([sys.executable, "-m", "rl_system", "--config", str(config_path)], cwd=tmp_path, ...)`, тот же интерпретатор и editable install, небольшой бюджет с несколькими реальными updates. Один успешный сценарий (exit 0, ожидаемый JSON в runs/) и один с ошибкой конфигурации (exit 1, без Run). Не отправлять реальный Ctrl+C в subprocess: платформенные сложности не оправданы при unit-покрытии.
@@ -1115,12 +1119,16 @@ continuous-action-rl-system/
 - Проверить критические границы порядка исполнения по снимкам фактических весов и optimizer state: некорректный градиент второго Critic не допускает ни одного Critic update; некорректное состояние после Adam 1 в Strict не допускает Adam 2; ошибка предварительной валидации Actor не допускает Actor/target updates; ошибка после Actor Adam в Strict не допускает soft updates. Проверить собственную численную ошибку → AgentNumericalError с cause, постороннюю InvalidArgumentError без преобразования, структурную ошибку отсутствующего градиента. Не требовать rollback или транзакционности произвольного сбоя.
 - `tests/rl_system/unit/agents/td3/test_agent_tracing.py` — обязательный регрессионный Unit-тест текущего TensorFlow MVP: после первоначального прогрева повторные вызовы с совместимыми входами не вызывают новых трассировок в обоих режимах валидации. Не фиксировать точное число первоначальных traces. Производительность измерять временным benchmark-инструментом, не постоянным pytest-тестом. Целевые тесты и полная регрессия графового Agent пройдены; сохранять их при дальнейшем развитии.
 
-**Тестовая стратегия 2.1:** сохранять действующие тесты, адаптировать затронутые fixtures/ожидания и удалять только устаревшие проверки старого механизма экспорта. Не дублировать тесты между уровнями.
+**Тестовая стратегия 2.1–2.2:** 2.1 завершена по подтверждению пользователя. Сохранять проверки initial observation завершённых/частичных эпизодов, независимых snapshots после reset, при ошибке/прерывании; существующие lifecycle, JSON, seed, графовые и математические гарантии. Не повторять все сценарии общей функции у каждого потребителя; проверять публичную интеграцию.
 
-- `unit/test_storage.py`: реальные операции с `tmp_path` для штатных сценариев; точечные mocks/monkeypatch для отказов. Инициализация отсутствующего/существующего/вложенного корня, файл вместо корня, фиксация абсолютного пути при изменении CWD. Все шесть комбинаций таблицы overwrite (6.10), Path и содержимое. После неудачной начальной записи директория остаётся, последующее overwrite=True допустимо. Неудачная сериализация/replace сохраняет предыдущий файл, временный очищается по возможности; отказ очистки не маскирует первопричину. Строгий JSON при записи, конкретные исключения и cause. Чтение через новый экземпляр, отсутствующий результат, некорректный/неканонический UUID4, другая версия, произвольный путь, некорректные JSON/UTF-8, все три запрещённых литерала. Не тестировать все причины отказов ОС, сам json/Path или отсутствующие гарантии валидации содержимого. Не создавать отдельные тесты на каждый issubclass.
-- `unit/test_training.py`: правильный initial observation завершённых и частичных эпизодов, разные snapshots последовательных эпизодов, независимость snapshot от последующей мутации массива, сохранение при ошибке/прерывании с обработанными переходами; сохранение прежней семантики partial и отсутствия лишних reset. Адаптировать ожидаемые записи, не добавлять численные проверки Trainer.
-- `unit/test_orchestrator.py`: начальная запись overwrite=False, итоговая overwrite=True; StorageRunCreationError не допускает Training и итоговой записи, StorageJSONWriteError при первой записи допускает одну итоговую попытку диагностики без Training. Проверять обработку общих категорий на конкретных исключениях. Сохранять сценарии TrainingError/TrainingInterruptedError, неожиданного Exception после известной регистрации, partial result, закрытия среды, приоритета первопричины, cause и notes. Успех Training + close/write error → RunFinalizationError с completed; ошибка Training + close/write error → исходная ошибка с notes. Close error не препятствует итоговой записи. Не повторять файловые тесты Storage; не требовать специальных гарантий Ctrl+C непосредственно при регистрации/записи или повторном Ctrl+C.
-- Integration: актуализировать существующие реальные сценарии Training/Orchestrator, дополнить загрузкой сохранённого RunResult через новый LocalRunStorage и проверкой initial observations после сериализации/десериализации. E2E: существующий CLI-сценарий с небольшим бюджетом, ожидаемые результаты и initial observation, сохранение exit codes; новый CLI-режим чтения не нужен. Целевые тесты по шагам и полная регрессия в конце 2.1.
+- `unit/agents/test_validation.py`: вектор, скаляр, array-like, целые/вещественные dtype, неверная форма, строки/complex/bool, NaN/Inf/переполнение float32, copy=True независимая копия, copy=False при совместимом dtype, переданный error_cls и cause.
+- `unit/agents/test_action_scaler.py`: симметричные/асимметричные и многомерные bounds, крайние и промежуточные значения, clipping, статические инварианты, совместимость с tf.function и градиент внутри диапазона. Перенести соответствующие тесты Agent, сохранить его публичные гарантии, регрессию updates и tracing.
+- `unit/agents/test_inference.py`: реальные небольшие Keras-модели, одиночный Actor/Critic, scaling, форма/dtype action, Python float Q, входные контракты, допустимость конечных actions вне bounds для Critic; численная эквивалентность deterministic Agent inference и независимой функции при одинаковых весах/входах. Нет проверок выходов или Strict/Basic.
+- `unit/agents/td3/test_agent.py`, `test_replay_buffer.py`, `test_agent_updates.py`, `test_agent_tracing.py`: актуализировать затронутые тесты, не ослаблять гарантии, проверять `get_checkpoint_models()` (точные имена, порядок, ссылки на реальные текущие модели), отсутствие регрессий графов. Не дублировать все случаи validation/scaler.
+- `unit/test_storage.py`: tmp_path и реальные модели для штатных операций, точечные mocks для отказов. Сохранить проверки корня, абсолютного пути/CWD, строгого JSON, чтения новым экземпляром, UUID, malformed JSON/UTF-8, запрещённых литералов, атомарной замены и cause. Новый create_run: структура, коллизия без изменения старых данных, частичный отказ и cleanup без маскировки. JSON: первая/повторная запись без overwrite, отсутствие Run без mkdir, сохранность старого файла при отказе. Checkpoints: успешная запись, коллизия, отсутствие checkpoints/, Actor failure прекращает операцию, Critic failure сохраняет доступный Actor, ошибка публикации и cleanup. Независимая загрузка моделей новым Storage, некорректный UUID/тип шага/имя, отсутствующие или повреждённые файлы, доступность Actor из частичного checkpoint; численная эквивалентность моделей до/после записи. Не тестировать внутренности библиотек или все ошибки ОС.
+- Unit config: обязательный строгий положительный checkpoint_interval, независимость от остальных лимитов, актуализация YAML и fixtures. `unit/test_training.py`: расписание 10/3 → 3,6,9,10; 10/5 → 5,10; 10/20 → 10; 4/1 → 1,2,3,4; независимо от warm-up, после всех updates, финал без дубля, нет дополнительных попыток после ошибки/Ctrl+C, неожиданные ошибки callback проходят текущий механизм Training. Не тестировать Storage в Trainer.
+- `unit/test_orchestrator.py`: create_run перед начальным JSON, отказ регистрации без Training/итоговой записи, отказ начального JSON после регистрации с одной итоговой диагностической попыткой, обязательный callback, успешные/неуспешные CheckpointResult, stderr, продолжение после ожидаемого отказа и последующая успешная попытка, completed при отказе финального checkpoint, неожиданные ошибки fail-fast, история при прерывании. Сохранять приоритет первопричины, close/финализацию, notes/cause и RunFinalizationError; не повторять файловые тесты.
+- Integration: актуализировать существующие Training/Orchestrator Pendulum-тесты; короткий реальный Training с updates, периодическая и финальная запись, JSON/история/initial observation, новый Storage, независимая загрузка Actor и Critic и inference без восстановления Agent. Новый файл не обязателен. E2E: существующий CLI с новым конфигом, ожидаемые checkpoints и история, exit codes, без новых CLI-команд. Полная регрессия в конце 2.2.
 
 ---
 
@@ -1158,12 +1166,17 @@ continuous-action-rl-system/
 | **Явные гиперпараметры, один effective config snapshot** | Полные YAML без неявных defaults/overrides; сериализуем валидированные данные без второго RunConfig и повторной валидации. |
 | **Agent Factory как функция; Orchestrator.run() → Path** | Специализированные параметры и создание агента изолированы от координатора; CLI не получает полную историю метрик и не выполняет экспорт. |
 | **Run lifecycle и двухфазная JSON-запись** | UUID4, единый JSON результатов Training на Run, конфигурация сохраняется до Training, итоговая запись через временный файл сохраняет предыдущую корректную версию при ошибке. Статус обучения независим от ошибки финализации; приоритет первопричины и notes. |
-| **Самостоятельный LocalRunStorage, общий контракт Run в run.py** | Оркестрация отделена от файловых операций; независимое чтение без Training, один конкретный компонент без универсального backend. Явный overwrite и категории Creation/Write сохраняют уникальность Run и возможность финализации после неудачной начальной записи. |
+| **Самостоятельный LocalRunStorage, общий контракт Run в run.py** | Оркестрация отделена от файловых операций; независимое чтение без Training, один конкретный компонент без универсального backend. Явная регистрация create_run и отдельная запись JSON сохраняют уникальность Run и возможность финализации после неудачной начальной записи. |
 | **Initial observation в EpisodeMetrics** | Независимый snapshot при reset даёт связь награды с исходными наблюдениями без полных траекторий и привязки Trainer к конкретной среде. |
 | **Минимальный CLI на argparse** | Один обязательный путь конфигурации, стандартные exit codes, traceback для разработки; без переопределения гиперпараметров и GUI. |
 | **Публичный API пакетов** | Явный `__all__` модулей, пока без реэкспортов; единственный источник версии в `pyproject.toml`, изменение только MINOR по крупным этапам. |
 | **HTTPS и API key для публичного VPS** | Даже если метрики несекретны, API key — секрет. Нет нужды в пользовательских аккаунтах. |
 | **Без multiprocessing/обязательного asyncio в MVP** | Не подтверждена необходимость, возрастает сложность отладки; оптимизация только после измерений. |
+| **Checkpoints Actor + Critic 1, отдельные `.keras`** | Независимая загрузка, минимальный код восстановления, исследовательская ценность первого Critic без full resume. |
+| **Общие ActionScaler и as_float32_array; независимый eager inference** | Устранение реального дублирования без иерархии inference-компонентов или изменения графов Agent. |
+| **Обязательный специализированный callback** | Trainer определяет момент, Orchestrator связывает Agent и Storage; ожидаемые ошибки записи не прерывают обучение. |
+| **Явная регистрация create_run, атомарность отдельных моделей** | Разделение подготовки структуры и записи; сохранение доступного Actor при отказе Critic, без retry/overwrite checkpoint. |
+| **История попыток в RunResult** | Диагностика независимо от TrainingResult; completed не обещает полноту артефактов. |
 
 ---
 
@@ -1173,7 +1186,6 @@ continuous-action-rl-system/
 
 | Вопрос | Когда |
 |---|---|
-| Сериализация policy, inference-метаданные, cadence checkpoint, сохранение и загрузка | 2.2 |
 | Независимая Evaluation, initial observations, конфигурация, собственная координация по необходимости, CLI и формат результатов | 2.3 |
 | Минимальный набор графиков Training/Evaluation, независимый сценарий CLI, API визуализации и сохранение графиков | 2.4 |
 | Постепенное сохранение метрик и освобождение записанного буфера, файловые логи, runtime metadata | Этап 4 |
@@ -1182,7 +1194,8 @@ continuous-action-rl-system/
 | Полные траектории observations/actions/per-step rewards, выбор записываемых эпизодов, объём и формат хранения, поведенческая диагностика, визуализация поведения/видео и расширение Evaluation | Этап 4 |
 | Исследование поведения политики, reward plateau и гиперпараметров; дополнительные диагностические метрики при содержательных основаниях | Этап 4 |
 | XLA, дополнительные параметры/теория графового исполнения, оптимизация потоков, отдельные eager-инструменты, gradient norms/clipping, расширенная валидация и воспроизводимость | Этап 4; не обязательная реализация |
-| Общие валидаторы и реэкспорты | Этап 4 или позднее, только при новых потребителях/росте дублирования или фактической потребности (6.7.7, 6.9.7) |
+| Расширение общих валидаторов и реэкспорты | Этап 4 или позднее, только при реальной потребности |
+| Batch/graph inference, анализ Q, best checkpoint, full training checkpoint/resume, семантика RunStatus, общая атомарная запись и восстановление частичных артефактов | Этап 4 или следующий цикл MVP; производительность eager Evaluation проверить в 2.3 |
 | Git-теги и релизы | Этапы 4–5 (6.9.7) |
 | Точные сущности/схемы PostgreSQL, URL API, DTO и транзакции | Этап 5 |
 | Experiment ID и группировка Runs | Этап 5 или 6 |
@@ -1230,7 +1243,7 @@ continuous-action-rl-system/
 
 | Подфаза | Результат |
 |---|---|
-| **2.1 — Local Run Storage** | Минимально достаточная организация локальных результатов и будущих артефактов. Добавление начального observation эпизода; согласование затронутых контрактов Trainer, результатов и сохранения. |
+| **2.1 — Local Run Storage (завершена)** | Минимально достаточная организация локальных результатов и будущих артефактов. Добавление начального observation эпизода; согласование затронутых контрактов Trainer, результатов и сохранения. |
 | **2.2 — Checkpoints** | Сохранение и загрузка обученной политики с необходимыми метаданными, интеграция с Training и Local Run Storage. Без полного training resume. |
 | **2.3 — Evaluation** | Независимая оценка загруженной фиксированной политики без exploration; сохранение результатов оценочных эпизодов, включая начальные observations. |
 | **2.4 — Visualization** | Минимальный `plots.py` для визуализации сохранённых результатов Training и Evaluation без повторного обучения. |
@@ -1238,20 +1251,21 @@ continuous-action-rl-system/
 Каждая подфаза сначала целиком проектируется в `00`, включая ответственность, контракты, тестирование и DoD, затем реализуется последовательными шагами. Интеграция и проверка происходят по мере реализации; отдельная подфаза интеграции не требуется. Детальный план текущей подфазы — 13.2. Полные траектории, постепенное сохранение метрик, файловое логирование и углублённая исследовательская диагностика не входят в Этап 2.
 
 
-### 13.2. Подфаза 2.1 — рабочий план реализации
+### 13.2. Подфаза 2.2 — рабочий план реализации
 
-Архитектурное проектирование завершено; реализация и проверки предстоят. Контракты — 6.8.4, 6.9, 6.10, 7.2–7.4, 8.1; тестирование — 10.1.
+Архитектурное проектирование завершено; реализация предстоит. Контракты — 6.5, 6.7–6.11, 7, 8.1; тестирование — 10.1.
 
 | Шаг | Содержание и результат |
 |---|---|
-| **2.1.1 — Local Run Storage** | Выделить общие контракты в run.py, реализовать иерархию исключений и LocalRunStorage с обоими режимами сохранения, независимым чтением, строгим JSON и обработкой ожидаемых отказов; целевые Unit-тесты Storage. |
-| **2.1.2 — Интеграция** | Создавать Storage внутри Orchestrator; делегировать файловые операции, сохранить регистрацию и финализацию, удалить старые файловые helpers, актуализировать Unit-тесты и прямые импорты контрактов. |
-| **2.1.3 — Initial observation** | Расширить EpisodeMetrics, создавать snapshot при reset, включать в завершённые и доступные частичные эпизоды; актуализировать тесты Trainer и затронутые fixtures. |
-| **2.1.4 — Итоговая проверка** | Актуализировать Integration/E2E, проверить сохранение и независимую загрузку, выполнить полную регрессию и проверить DoD. |
+| **2.2.1 — Общие вычислительные механизмы** | `agents/validation.py`, as_float32_array, переиспользование Agent/Buffer, ActionScaler и интеграция в три существующих вычислительных пути; новые и актуализированные Unit-тесты, сохранение графовых гарантий. |
+| **2.2.2 — Independent inference и контракт Agent** | `agents/inference.py`, две одиночные eager-функции, расширение OffPolicyAgent и реализация get_checkpoint_models, целевые тесты и эквивалентность. |
+| **2.2.3 — LocalRunStorage** | create_run, удаление overwrite, общий приватный валидатор UUID, save/load checkpoint, атомарность отдельных моделей, частичные отказы, два новых исключения и Unit-тесты. |
+| **2.2.4 — Интеграция** | TrainingConfig/YAML, обязательный callback и расписание, CheckpointResult/RunResult, новый контракт регистрации Orchestrator, callback/диагностика, Unit-тесты config/Trainer/Orchestrator. |
+| **2.2.5 — Итоговая проверка** | Актуализировать Integration/E2E, полный цикл сохранения/загрузки/inference, полная регрессия и DoD. |
 
-**DoD 2.1:** самостоятельный LocalRunStorage и общий контракт Run реализованы; Orchestrator не дублирует файловую ответственность; оба режима записи, независимое чтение, строгая сериализация/атомарная замена, иерархия исключений и ожидаемые отказные сценарии соответствуют 6.10; жизненный цикл и финализация сохранены в согласованных границах; initial observation присутствует в завершённых и доступных частичных эпизодах; целевые тесты, актуализированные Integration/E2E и полная регрессия успешно пройдены.
+**DoD 2.2:** общая валидация и ActionScaler используются согласованными потребителями без регрессии математических и графовых контрактов; две независимые inference-функции работают; Agent предоставляет Actor/Critic 1; Storage регистрирует Run, записывает JSON без overwrite, сохраняет/загружает отдельные `.keras` модели с согласованной атомарностью и частичными отказами; Trainer вызывает обязательный callback по расписанию и на последнем шаге без дублирования; ожидаемые отказы не останавливают Training, история отражена в RunResult, статусы и финализация сохранены; целевые Unit, Integration/E2E и полная регрессия пройдены.
 
-На Этапе 4 переоцениваем backlog, в том числе возможное разделение инженерного развития, исследовательского инструментария и развития RL-ядра на самостоятельные этапы; текущую нумерацию roadmap заранее не меняем.
+**Уточнить при реализации:** точные сигнатуры inference и класс входной ошибки; фактический контракт исключений ReplayBuffer (если он по-прежнему использует стандартные TypeError/ValueError, не менять его молча ради обязательного `error_cls: type[RLSystemError]`, согласовать совместимый вариант); точные ожидаемые исключения Keras. На шаге 3 допустимо временное несовпадение старых вызовов Orchestrator до интеграции шага 4; не плодить переходные API. Не вводить отдельную общую атомарную абстракцию без реального основания. На Этапе 4 переоценить backlog и возможное разделение этапа; roadmap заранее не менять.
 
 ---
 
