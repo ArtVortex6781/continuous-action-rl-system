@@ -30,8 +30,10 @@ __all__ = [
     "StorageRunCreationError",
     "StorageReadError",
     "StorageJSONReadError",
+    "StorageCheckpointReadError",
     "StorageWriteError",
     "StorageJSONWriteError",
+    "StorageCheckpointWriteError",
 ]
 
 
@@ -151,9 +153,17 @@ class StorageJSONReadError(StorageReadError):
     """Ошибка чтения или десериализации JSON."""
 
 
+class StorageCheckpointReadError(StorageReadError):
+    """Ошибка чтения или десериализации модели checkpoint."""
+
+
 class StorageWriteError(StorageError):
     """Ошибка записи данных в существующее пространство хранения."""
 
 
 class StorageJSONWriteError(StorageWriteError):
     """Ошибка сериализации или записи JSON."""
+
+
+class StorageCheckpointWriteError(StorageWriteError):
+    """Ошибка создания checkpoint, сериализации или публикации модели."""
