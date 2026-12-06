@@ -5,6 +5,9 @@ from typing import Any
 
 import numpy as np
 
+from rl_system.agents.validation import as_float32_array
+from rl_system.exceptions import AgentInputError
+
 __all__ = [
     "ReplayBatch",
     "ReplayBuffer",
@@ -31,60 +34,16 @@ class ReplayBatch:
     truncated: np.ndarray
 
 
-def _as_float32_vector(value: Any, dimension: int, name: str) -> np.ndarray:
-    """Validate a real numeric vector and prepare its independent storage copy.
-
-    :param value: input vector, as an array or array-like sequence.
-    :param dimension: required vector length.
-    :param name: field name used in validation errors.
-    :return: independent finite ``float32`` vector of the required shape.
-    :raises TypeError: if the elements do not have a real numeric dtype.
-    :raises ValueError: if the vector shape is wrong or values are nonfinite.
-    """
-    array = np.asarray(value)
-    if array.shape != (dimension,):
-        raise ValueError(f"{name} must have shape ({dimension},), got {array.shape}")
-    if array.dtype.kind not in ("i", "u", "f"):
-        raise TypeError(f"{name} must contain real numeric values, got {array.dtype}")
-
-    with np.errstate(over = "ignore", invalid = "ignore"):
-        converted = array.astype(np.float32, copy = True)
-    if not np.all(np.isfinite(converted)):
-        raise ValueError(f"{name} must contain only finite float32 values")
-    return converted
-
-
-def _as_float32_reward(value: Any) -> np.float32:
-    """Validate a real numeric scalar reward before storage.
-
-    :param value: scalar reward supplied with a transition.
-    :return: finite ``float32`` reward.
-    :raises TypeError: if the reward has a nonnumeric or complex dtype.
-    :raises ValueError: if it is not scalar or becomes nonfinite in float32.
-    """
-    array = np.asarray(value)
-    if array.ndim != 0:
-        raise ValueError(f"reward must be a scalar, got shape {array.shape}")
-    if array.dtype.kind not in ("i", "u", "f"):
-        raise TypeError(f"reward must be a real numeric scalar, got {array.dtype}")
-
-    with np.errstate(over = "ignore", invalid = "ignore"):
-        converted = array.astype(np.float32)
-    if not bool(np.isfinite(converted)):
-        raise ValueError("reward must be finite after conversion to float32")
-    return np.float32(converted.item())
-
-
 def _as_boolean_flag(value: Any, name: str) -> bool:
     """Validate an actual boolean, without accepting numeric zero or one.
 
     :param value: transition termination or truncation flag.
     :param name: flag name used in validation errors.
     :return: the flag as a Python boolean.
-    :raises TypeError: if the flag is not ``bool`` or ``numpy.bool_``.
+    :raises AgentInputError: if the flag is not ``bool`` or ``numpy.bool_``.
     """
     if not isinstance(value, (bool, np.bool_)):
-        raise TypeError(f"{name} must be a boolean")
+        raise AgentInputError(f"{name} must be a boolean")
     return bool(value)
 
 
@@ -148,13 +107,20 @@ class ReplayBuffer:
         :param terminated: true environment termination flag.
         :param truncated: time-limit or other episode truncation flag.
         :return: None.
-        :raises TypeError: if values or flags have unsupported types.
-        :raises ValueError: if shapes or numeric values are invalid.
+        :raises AgentInputError: if a transition field violates its input contract.
         """
-        obs_value = _as_float32_vector(obs, self.obs_dim, "obs")
-        action_value = _as_float32_vector(action, self.act_dim, "action")
-        reward_value = _as_float32_reward(reward)
-        next_obs_value = _as_float32_vector(next_obs, self.obs_dim, "next_obs")
+        obs_value = as_float32_array(
+            obs, (self.obs_dim,), "obs", error_cls = AgentInputError,
+        )
+        action_value = as_float32_array(
+            action, (self.act_dim,), "action", error_cls = AgentInputError,
+        )
+        reward_value = as_float32_array(
+            reward, (), "reward", error_cls = AgentInputError, copy = False,
+        )[()]
+        next_obs_value = as_float32_array(
+            next_obs, (self.obs_dim,), "next_obs", error_cls = AgentInputError,
+        )
         terminated_value = _as_boolean_flag(terminated, "terminated")
         truncated_value = _as_boolean_flag(truncated, "truncated")
 
