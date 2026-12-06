@@ -341,7 +341,7 @@ def test_critic_graph_uses_current_batch_noise_and_weights(agent, batch):
 
     def check():
         # Compute the expected losses using current weights outside the graph.
-        target_action = agent._scale_action(tf.clip_by_value(
+        target_action = agent._action_scaler.scale(tf.clip_by_value(
             agent._target_actor(next_obs, training = False) + tf.clip_by_value(noise, -0.5, 0.5), -1., 1.))
         target = rewards + agent._config.gamma * (1. - terminated) * tf.minimum(
             agent._target_critic_1([next_obs, target_action], training = False),
@@ -422,7 +422,7 @@ def test_policy_graph_uses_current_observations_and_weights(agent, batch):
 
     def check_policy(observations, step):
         expected = -float(tf.reduce_mean(agent._critic_1(
-            [observations, agent._scale_action(agent._actor(observations, training = False))],
+            [observations, agent._action_scaler.scale(agent._actor(observations, training = False))],
             training = False)).numpy())
         critic_state = _main_critic_state(agent)
         critics_before = _snapshot(critic_state)
@@ -453,16 +453,6 @@ def test_policy_graph_uses_current_observations_and_weights(agent, batch):
     _critic_graph(agent, batch)
     agent._actor.weights[-1].assign_add(tf.constant([0.25, -0.25]))
     check_policy(obs + 0.5, 3)
-
-
-def test_scaling_clips_and_preserves_interior_gradient(agent):
-    normalized = tf.Variable([[-2., 2.], [0., 0.], [2., -2.]], dtype = tf.float32)
-    with tf.GradientTape() as tape:
-        scaled = agent._scale_action(normalized)
-        loss = tf.reduce_sum(scaled)
-    np.testing.assert_allclose(scaled.numpy(), [[-2., 5.], [1., 3.], [4., 1.]])
-    np.testing.assert_allclose(tape.gradient(loss, normalized).numpy(),
-                               [[0., 0.], [3., 2.], [0., 0.]])
 
 
 @pytest.mark.parametrize("mode", ["strict", "basic"])
