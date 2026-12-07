@@ -1,4 +1,4 @@
-"""Component tests for the sequential Trainer (subphases 1.6 and 2.1)."""
+"""Component tests for the sequential Trainer (subphases 1.6, 2.1 and 2.2)."""
 
 import json
 from collections import Counter
@@ -124,6 +124,7 @@ def _config(**overrides):
         "learning_starts": 1,
         "train_frequency": 1,
         "gradient_steps": 1,
+        "checkpoint_interval": 5000,
         "progress": ProgressConfig(
             step_interval = 0,
             episode_interval = 0,
@@ -139,11 +140,18 @@ def _config(**overrides):
     return TrainingConfig(**data)
 
 
-def _make_trainer(*, endings = None, update_results = None, failure = None, error = None, **config):
+def _make_trainer(
+        *, endings = None, update_results = None, failure = None, error = None,
+        checkpoint_callback = None, **config,
+):
     trace = _Trace(failure, error)
     env = _Environment(trace, endings)
     agent = _Agent(trace, update_results)
-    return Trainer(env, agent, _config(**config)), env, agent, trace
+    if checkpoint_callback is None:
+        checkpoint_callback = lambda step: None
+    return Trainer(
+        env, agent, _config(**config), checkpoint_callback = checkpoint_callback,
+    ), env, agent, trace
 
 
 def _episode(number, step, reward, length, terminated = False, truncated = False):
@@ -671,3 +679,109 @@ def test_progress_zero_duration(monkeypatch, capsys):
     assert 'interval: N/A steps/s | N/A updates/s' in report
     assert result['steps_per_second'] is None
     assert result['updates_per_second'] is None
+
+
+# Checkpoint scheduling (subphase 2.2).
+
+
+@pytest.mark.parametrize("total_steps,interval,expected", [
+    (10, 3, [3, 6, 9, 10]),
+    (10, 5, [5, 10]),
+    (10, 20, [10]),
+    (4, 1, [1, 2, 3, 4]),
+])
+def test_checkpoint_schedule(total_steps, interval, expected):
+    checkpoints = []
+    trainer, _, _, _ = _make_trainer(
+        total_steps = total_steps, checkpoint_interval = interval,
+        warmup_steps = total_steps, learning_starts = total_steps,
+        checkpoint_callback = checkpoints.append,
+    )
+
+    result = trainer.train()
+
+    assert checkpoints == expected
+    assert result["environment_steps"] == total_steps
+    assert result["update_count"] == 1
+
+
+def test_checkpoint_after_all_updates_before_progress_and_reset(monkeypatch):
+    def checkpoint(step):
+        trace.record("checkpoint", step)
+
+    trainer, _, _, trace = _make_trainer(
+        total_steps = 3, checkpoint_interval = 2, gradient_steps = 2,
+        endings = {2: (False, True)}, checkpoint_callback = checkpoint,
+        progress = _progress(step_interval = 1),
+    )
+    original_report = trainer._report_progress
+
+    def report(**kwargs):
+        trace.record("report", kwargs["global_step"])
+        return original_report(**kwargs)
+
+    monkeypatch.setattr(trainer, "_report_progress", report)
+    result = trainer.train()
+
+    assert [event[0] for event in trace.events] == [
+        "seed", "reset",
+        "select", "step", "store", "update", "update", "report",
+        "select", "step", "store", "update", "update", "checkpoint", "report", "reset",
+        "select", "step", "store", "update", "update", "checkpoint", "report",
+    ]
+    assert [event[1] for event in trace.events if event[0] == "checkpoint"] == [2, 3]
+    assert result["update_count"] == 6
+
+
+@pytest.mark.parametrize("error_type,wrapper", [
+    (RuntimeError, TrainingError), (KeyboardInterrupt, TrainingInterruptedError),
+])
+def test_checkpoint_callback_failure_preserves_confirmed_result(error_type, wrapper):
+    checkpoints = []
+    cause = error_type("checkpoint callback failed")
+
+    def checkpoint(step):
+        checkpoints.append(step)
+        if step == 4:
+            raise cause
+
+    trainer, env, _, _ = _make_trainer(
+        total_steps = 5, checkpoint_interval = 2, gradient_steps = 2,
+        endings = {4: (False, True)}, checkpoint_callback = checkpoint,
+    )
+
+    with pytest.raises(wrapper) as caught:
+        trainer.train()
+
+    assert type(caught.value) is wrapper
+    assert caught.value.__cause__ is cause
+    assert checkpoints == [2, 4]
+    result = caught.value.result
+    assert result["environment_steps"] == 4
+    assert result["update_count"] == 8
+    assert result["update_metrics"][-1]["global_step"] == 4
+    assert result["episode_metrics"] == [_episode(1, 4, 5.0, 4, truncated = True)]
+    assert result["partial_episode"] is None
+    assert len(env.initial_observations) == 1
+    assert not env.closed
+
+
+@pytest.mark.parametrize("error_type,wrapper", [
+    (RuntimeError, TrainingError), (KeyboardInterrupt, TrainingInterruptedError),
+])
+def test_no_checkpoint_after_update_failure(error_type, wrapper):
+    checkpoints = []
+    cause = error_type("update failed")
+    trainer, _, _, _ = _make_trainer(
+        total_steps = 5, checkpoint_interval = 2,
+        failure = ("update", 4), error = cause,
+        checkpoint_callback = checkpoints.append,
+    )
+
+    with pytest.raises(wrapper) as caught:
+        trainer.train()
+
+    assert caught.value.__cause__ is cause
+    assert checkpoints == [2]
+    assert caught.value.result["environment_steps"] == 4
+    assert caught.value.result["update_count"] == 3
