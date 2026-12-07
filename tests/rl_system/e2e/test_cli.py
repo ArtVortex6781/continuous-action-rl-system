@@ -60,6 +60,7 @@ def test_cli_completes_local_run(tmp_path):
             "learning_starts": 4,
             "train_frequency": 2,
             "gradient_steps": 2,
+            "checkpoint_interval": 3,
             "progress": {
                 "step_interval": 0,
                 "episode_interval": 0,
@@ -86,6 +87,23 @@ def test_cli_completes_local_run(tmp_path):
     assert result["config"] == data
     assert result["error"] is None
     assert result["cleanup_error"] is None
+    assert result["checkpoint_results"] == [
+        {"global_step": step, "success": True, "error": None}
+        for step in (3, 6, 8)
+    ]
+    checkpoints_dir = result_path.parent / "checkpoints"
+    assert checkpoints_dir.is_dir()
+    assert {path.name for path in checkpoints_dir.iterdir()} == {"3", "6", "8"}
+    for step in (3, 6, 8):
+        checkpoint_dir = checkpoints_dir / str(step)
+        assert checkpoint_dir.is_dir()
+        assert {path.name for path in checkpoint_dir.iterdir()} == {
+            "actor.keras", "critic_1.keras",
+        }
+        for model_name in ("actor.keras", "critic_1.keras"):
+            model_path = checkpoint_dir / model_name
+            assert model_path.is_file()
+            assert model_path.stat().st_size > 0
     training = result["training_result"]
     assert training["environment_steps"] == 8
     assert training["update_count"] == len(training["update_metrics"]) == 6
