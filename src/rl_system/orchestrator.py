@@ -1,5 +1,6 @@
 """Compose local RL runs and coordinate their lifecycle and finalization."""
 
+import sys
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,11 +13,11 @@ from rl_system.config import load_config
 from rl_system.environment import make_environment
 from rl_system.exceptions import (
     RunFinalizationError,
-    StorageWriteError,
+    StorageCheckpointWriteError,
     TrainingError,
     TrainingInterruptedError,
 )
-from rl_system.run import EnvironmentMetadata, ErrorInfo, RunResult
+from rl_system.run import CheckpointResult, EnvironmentMetadata, ErrorInfo, RunResult
 from rl_system.storage import LocalRunStorage
 from rl_system.training import Trainer
 
@@ -52,7 +53,8 @@ class Orchestrator:
         Preparation failures do not register a run. Once registered, an initial
         snapshot must be saved before training starts. The environment is closed
         before final export, and ordinary secondary failures do not replace a
-        primary execution error.
+        primary execution error. Expected checkpoint write failures are recorded
+        without stopping training.
 
         :param config_path: path to the user YAML configuration.
         :return: absolute path to the final JSON result after successful training
@@ -78,7 +80,6 @@ class Orchestrator:
             agent, algorithm_params = make_agent(
                 config.algorithm, spec, seed = config.training.seed,
             )
-            trainer = Trainer(env, agent, config.training)
 
             effective_config = config.model_dump(mode = "json")
             effective_config["algorithm"]["params"] = algorithm_params
@@ -90,24 +91,51 @@ class Orchestrator:
                 "max_episode_steps": getattr(env.spec, "max_episode_steps", None),
             }
 
+            run_id = str(uuid4())
+            created_at = datetime.now(timezone.utc).isoformat()
+            checkpoint_results: list[CheckpointResult] = []
+
+            def _save_checkpoint(global_step: int) -> None:
+                models = agent.get_checkpoint_models()
+                try:
+                    self._storage.save_checkpoint(run_id, global_step, models)
+                except StorageCheckpointWriteError as exc:
+                    checkpoint_results.append({
+                        "global_step": global_step,
+                        "success": False,
+                        "error": self._build_error_info(exc),
+                    })
+                    print(
+                        f"Checkpoint saving failed for run {run_id} at step {global_step}: {exc}",
+                        file = sys.stderr,
+                        flush = True,
+                    )
+                else:
+                    checkpoint_results.append({
+                        "global_step": global_step,
+                        "success": True,
+                        "error": None,
+                    })
+
+            trainer = Trainer(
+                env, agent, config.training, checkpoint_callback = _save_checkpoint,
+            )
+
+            self._storage.create_run(run_id)
+            registered = True
             result = {
-                "run_id": str(uuid4()),
+                "run_id": run_id,
                 "status": "running",
-                "created_at": datetime.now(timezone.utc).isoformat(),
+                "created_at": created_at,
                 "config": effective_config,
                 "environment_metadata": environment_metadata,
                 "training_result": None,
                 "error": None,
                 "cleanup_error": None,
+                "checkpoint_results": checkpoint_results,
             }
 
-            try:
-                self._storage.save_run_result(result, overwrite = False)
-            except StorageWriteError:
-                # Storage has created the directory, even though its first write failed.
-                registered = True
-                raise
-            registered = True
+            self._storage.save_run_result(result)
 
             result["training_result"] = trainer.train()
             result["status"] = "completed"
@@ -140,7 +168,7 @@ class Orchestrator:
                 result["cleanup_error"] = self._build_error_info(cleanup_error)
 
             try:
-                result_path = self._storage.save_run_result(result, overwrite = True)
+                result_path = self._storage.save_run_result(result)
             except Exception as exc:
                 export_error = exc
 
