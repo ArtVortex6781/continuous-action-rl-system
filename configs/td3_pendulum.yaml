@@ -39,6 +39,7 @@ training:
   learning_starts: 1000
   train_frequency: 1
   gradient_steps: 1
+  checkpoint_interval: 5000
   progress:
     step_interval: 1000
     episode_interval: 2

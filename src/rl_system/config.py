@@ -156,6 +156,7 @@ class TrainingConfig(BaseModel):
     :param learning_starts: first step eligible for updates, from one to total_steps.
     :param train_frequency: positive interval between update series in environment steps.
     :param gradient_steps: maximum number of agent update calls per series.
+    :param checkpoint_interval: positive checkpoint interval in environment steps.
     :param progress: console progress reporting settings.
     :raises pydantic.ValidationError: if a field or cross-field constraint is invalid.
     """
@@ -168,6 +169,7 @@ class TrainingConfig(BaseModel):
     learning_starts: int = Field(ge = 1)
     train_frequency: int = Field(ge = 1)
     gradient_steps: int = Field(ge = 1)
+    checkpoint_interval: int = Field(ge = 1)
     progress: ProgressConfig
 
     @model_validator(mode = "after")
