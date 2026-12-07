@@ -31,7 +31,7 @@ def result() -> RunResult:
         "status": "running",
         "created_at": "2026-12-05T12:00:00+00:00",
         "config": {"environment": {"id": "Pendulum-v1", "kwargs": {}},
-                   "training": {"seed": 42}},
+                   "training": {"seed": 42, "checkpoint_interval": 200}},
         "environment_metadata": {
             "observation_dim": 3, "action_dim": 1,
             "action_low": [-2.0], "action_high": [2.0],
@@ -40,6 +40,7 @@ def result() -> RunResult:
         "training_result": None,
         "error": None,
         "cleanup_error": None,
+        "checkpoint_results": [],
     }
 
 
@@ -65,6 +66,9 @@ def completed_result(result: RunResult) -> RunResult:
         }],
         "partial_episode": None,
     }
+    completed["checkpoint_results"] = [
+        {"global_step": 200, "success": True, "error": None},
+    ]
     return completed
 
 
