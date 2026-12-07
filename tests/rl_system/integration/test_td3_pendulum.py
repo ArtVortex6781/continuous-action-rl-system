@@ -30,6 +30,7 @@ def test_td3_pendulum_smoke(tmp_path):
             'total_steps': 10, 'seed': seed,
             'warmup_steps': 0, 'learning_starts': 1,
             'train_frequency': 1, 'gradient_steps': 1,
+            "checkpoint_interval": 5000,
             'progress': {
                 'step_interval': 0, 'episode_interval': 0,
                 'episode_start': 1, 'reward_window': 0,
