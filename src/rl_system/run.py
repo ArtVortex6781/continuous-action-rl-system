@@ -9,6 +9,7 @@ __all__ = [
     "RunStatus",
     "EnvironmentMetadata",
     "ErrorInfo",
+    "CheckpointResult",
     "RunResult",
 ]
 
@@ -45,6 +46,19 @@ class ErrorInfo(TypedDict):
     traceback: str
 
 
+class CheckpointResult(TypedDict):
+    """Result of a completed checkpoint saving attempt.
+
+    :param global_step: confirmed environment step of the attempt.
+    :param success: whether all checkpoint models were saved successfully.
+    :param error: saving error, or None on success.
+    """
+
+    global_step: int
+    success: bool
+    error: ErrorInfo | None
+
+
 class RunResult(TypedDict):
     """Local run snapshot with available training results and diagnostics.
 
@@ -56,6 +70,7 @@ class RunResult(TypedDict):
     :param training_result: complete or partial result, or None if unavailable.
     :param error: primary execution error or interruption, if any.
     :param cleanup_error: environment close error, if any.
+    :param checkpoint_results: history of completed checkpoint saving attempts.
     """
 
     run_id: str
@@ -66,3 +81,4 @@ class RunResult(TypedDict):
     training_result: "TrainingResult | None"
     error: ErrorInfo | None
     cleanup_error: ErrorInfo | None
+    checkpoint_results: list[CheckpointResult]
