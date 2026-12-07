@@ -53,6 +53,7 @@ def test_training_pendulum(tmp_path):
             "learning_starts": 4,
             "train_frequency": 2,
             "gradient_steps": 2,
+            "checkpoint_interval": 10,
             "progress": {
                 "step_interval": 0,
                 "episode_interval": 0,
@@ -73,8 +74,13 @@ def test_training_pendulum(tmp_path):
     env, spec = make_environment(config.environment)
     try:
         agent = TD3Agent(spec, td3_config, seed = config.training.seed)
-        trainer = Trainer(env, agent, config.training)
+        checkpoint_steps: list[int] = []
+        trainer = Trainer(
+            env, agent, config.training, checkpoint_callback = checkpoint_steps.append,
+        )
         result = trainer.train()
+
+        assert checkpoint_steps == [10, 20, 24]
 
         assert result["environment_steps"] == 24
         assert result["update_count"] == 22
