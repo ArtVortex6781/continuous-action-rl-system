@@ -1,4 +1,4 @@
-"""Unit tests for Configuration models and YAML loading (subphases 1.1 and 1.6)."""
+"""Unit tests for Configuration models and YAML loading."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -39,6 +39,7 @@ def _training_data(**overrides):
         "learning_starts": 1000,
         "train_frequency": 1,
         "gradient_steps": 1,
+        "checkpoint_interval": 5000,
         "progress": _progress_data(),
     }
     data.update(overrides)
@@ -65,6 +66,7 @@ def test_run_config_valid(valid_data):
     assert config.training.total_steps == 35_000
     assert isinstance(config.training.progress, ProgressConfig)
     assert config.training.seed == 42
+    assert config.training.checkpoint_interval == 5000
     assert config.model_dump(mode = "json") == valid_data
 
 
@@ -90,6 +92,7 @@ def test_environment_kwargs_default_is_independent():
         ("training", "learning_starts"),
         ("training", "train_frequency"),
         ("training", "gradient_steps"),
+        ("training", "checkpoint_interval"),
         ("training", "progress"),
     ],
 )
@@ -239,6 +242,7 @@ training:
   learning_starts: 1000
   train_frequency: 1
   gradient_steps: 1
+  checkpoint_interval: 5000
   progress:
     step_interval: 1000
     episode_interval: 2
@@ -367,7 +371,8 @@ def test_load_config_defers_algorithm_support_check(tmp_path):
 # Subphase 1.6: training schedules and progress configuration.
 
 
-@pytest.mark.parametrize("field", ["warmup_steps", "learning_starts", "train_frequency", "gradient_steps"])
+@pytest.mark.parametrize("field", ["warmup_steps", "learning_starts", "train_frequency", "gradient_steps",
+                                   "checkpoint_interval"])
 @pytest.mark.parametrize("invalid", [True, False, 1.5, "1", None])
 def test_training_schedule_fields_require_strict_integers(field, invalid):
     with pytest.raises(ValidationError) as exc_info:
@@ -380,7 +385,8 @@ def test_training_schedule_fields_require_strict_integers(field, invalid):
     [("warmup_steps", -1), ("warmup_steps", 35_001),
      ("learning_starts", 0), ("learning_starts", 35_001),
      ("train_frequency", 0), ("train_frequency", -1),
-     ("gradient_steps", 0), ("gradient_steps", -1)],
+     ("gradient_steps", 0), ("gradient_steps", -1),
+     ("checkpoint_interval", 0), ("checkpoint_interval", -1)],
 )
 def test_training_schedule_bounds(field, invalid):
     with pytest.raises(ValidationError, match = field):
@@ -395,6 +401,15 @@ def test_training_schedule_boundaries_and_independent_thresholds(warmup, starts)
     ))
     assert (config.warmup_steps, config.learning_starts) == (warmup, starts)
     assert (config.train_frequency, config.gradient_steps) == (11, 12)
+
+
+@pytest.mark.parametrize("interval", [1, 3, 10, 20])
+def test_checkpoint_interval_is_independent_of_training_schedules(interval):
+    config = TrainingConfig.model_validate(_training_data(
+        total_steps = 10, warmup_steps = 4, learning_starts = 6,
+        train_frequency = 7, gradient_steps = 2, checkpoint_interval = interval,
+    ))
+    assert config.checkpoint_interval == interval
 
 
 def test_single_step_budget_is_valid():
