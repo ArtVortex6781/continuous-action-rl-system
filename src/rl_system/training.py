@@ -1,6 +1,7 @@
 """Sequential off-policy training with complete in-memory metric histories."""
 
 import time
+from collections.abc import Callable
 from statistics import mean
 from typing import TypedDict
 
@@ -87,12 +88,22 @@ class Trainer:
     :param env: prepared Gymnasium environment.
     :param agent: prepared off-policy agent.
     :param config: validated training configuration.
+    :param checkpoint_callback: synchronous callback receiving the confirmed
+        environment step at each scheduled checkpoint, including the final step.
     """
 
-    def __init__(self, env: gym.Env, agent: OffPolicyAgent, config: TrainingConfig) -> None:
+    def __init__(
+            self,
+            env: gym.Env,
+            agent: OffPolicyAgent,
+            config: TrainingConfig,
+            *,
+            checkpoint_callback: Callable[[int], None],
+    ) -> None:
         self._env = env
         self._agent = agent
         self._config = config
+        self._checkpoint_callback = checkpoint_callback
         self._has_started = False
 
     def _initialize_environment(self) -> np.ndarray:
@@ -320,6 +331,12 @@ class Trainer:
                             "update": len(update_metrics) + 1,
                             "metrics": metrics,
                         })
+
+                if (
+                        global_step % config.checkpoint_interval == 0
+                        or global_step == config.total_steps
+                ):
+                    self._checkpoint_callback(global_step)
 
                 if reporting_enabled:
                     episode_count = len(episode_metrics)
