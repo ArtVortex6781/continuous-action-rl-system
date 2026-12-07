@@ -15,6 +15,7 @@ from rl_system.environment import EnvironmentSpec
 from rl_system.exceptions import (
     InvalidConfigError,
     RunFinalizationError,
+    StorageCheckpointWriteError,
     StorageInitializationError,
     StorageJSONWriteError,
     StorageRunCreationError,
@@ -33,6 +34,7 @@ def setup(monkeypatch, tmp_path):
         "training": {
             "total_steps": 3, "seed": 42, "warmup_steps": 1,
             "learning_starts": 1, "train_frequency": 1, "gradient_steps": 1,
+            "checkpoint_interval": 2,
             "progress": {
                 "step_interval": 0, "episode_interval": 0, "episode_start": 1,
                 "reward_window": 0, "show_update_count": False,
@@ -45,7 +47,8 @@ def setup(monkeypatch, tmp_path):
                            np.array([2], dtype = np.float32))
     env = Mock()
     env.spec = SimpleNamespace(max_episode_steps = 2)
-    agent = object()
+    agent = Mock()
+    agent.get_checkpoint_models.return_value = {"actor": object(), "critic_1": object()}
     params = {"example": [1.0, 2.0], "normalized": True}
     training = {
         "environment_steps": 3, "update_count": 1, "episode_count": 1,
@@ -71,15 +74,18 @@ def setup(monkeypatch, tmp_path):
     calls.attach_mock(env.close, "close")
     storage = Mock(spec = module.LocalRunStorage)
     calls.storage.return_value = storage
+    calls.attach_mock(storage.create_run, "create")
     calls.attach_mock(storage.save_run_result, "save")
-    snapshots: list[tuple[RunResult, bool]] = []
+    calls.attach_mock(storage.save_checkpoint, "checkpoint")
+    calls.attach_mock(agent.get_checkpoint_models, "models")
+    snapshots: list[RunResult] = []
     failures = {}
 
-    def save(result, *, overwrite = False):
+    def save(result):
         # Orchestrator mutates the same result dictionary between saves.
         # Capture its value at the boundary, rather than Mock's live reference.
-        snapshots.append((deepcopy(result), overwrite))
-        error = failures.get(overwrite)
+        snapshots.append(deepcopy(result))
+        error = failures.get("initial" if result["status"] == "running" else "final")
         if error is not None:
             raise error
         return runs / result["run_id"] / "training_result.json"
@@ -112,17 +118,17 @@ def assert_no_saved_note(error):
 
 
 def assert_finalization(setup, status, *, training_started = True):
-    assert [(result["status"], overwrite) for result, overwrite in setup.snapshots] == [
-        ("running", False), (status, True),
-    ]
-    names = [call[0] for call in setup.calls.mock_calls]
-    expected = ["save"]
+    assert [result["status"] for result in setup.snapshots] == ["running", status]
+    names = [call[0] for call in setup.calls.mock_calls
+             if call[0] in ("create", "save", "trainer().train", "close")]
+    expected = ["create", "save"]
     if training_started:
         expected.append("trainer().train")
     expected.extend(["close", "save"])
-    assert names[names.index("save"):] == expected
+    assert names == expected
+    setup.calls.create.assert_called_once_with(setup.snapshots[0]["run_id"])
     setup.env.close.assert_called_once_with()
-    result = setup.snapshots[-1][0]
+    result = setup.snapshots[-1]
     return setup.runs / result["run_id"] / "training_result.json", result
 
 
@@ -141,8 +147,8 @@ def test_successful_run(setup):
 
     def train():
         assert len(setup.snapshots) == 1
-        snapshot, overwrite = setup.snapshots[0]
-        assert overwrite is False
+        snapshot = setup.snapshots[0]
+        assert snapshot["checkpoint_results"] == []
         assert snapshot["status"] == "running"
         assert snapshot["training_result"] is None
         assert snapshot["error"] is None
@@ -153,7 +159,7 @@ def test_successful_run(setup):
     setup.train.side_effect = train
     path = setup.orchestrator.run(setup.config_path)
     saved_path, result = assert_finalization(setup, "completed")
-    initial = setup.snapshots[0][0]
+    initial = setup.snapshots[0]
     assert path == saved_path
     assert UUID(result["run_id"]).version == 4
     assert path.parent.name == result["run_id"]
@@ -173,13 +179,18 @@ def test_successful_run(setup):
         assert result[key] == initial[key]
     assert [call[0] for call in setup.calls.mock_calls] == [
         "storage", "load", "seed", "environment", "agent", "trainer",
-        "save", "trainer().train", "close", "save",
+        "create", "save", "trainer().train", "close", "save",
     ]
     setup.calls.load.assert_called_once_with(setup.config_path)
     setup.calls.seed.assert_called_once_with(42)
     setup.calls.environment.assert_called_once_with(setup.config.environment)
     setup.calls.agent.assert_called_once_with(setup.config.algorithm, setup.spec, seed = 42)
-    setup.calls.trainer.assert_called_once_with(setup.env, setup.agent, setup.config.training)
+    callback = setup.calls.trainer.call_args.kwargs["checkpoint_callback"]
+    assert callable(callback)
+    setup.calls.trainer.assert_called_once_with(
+        setup.env, setup.agent, setup.config.training, checkpoint_callback = callback,
+    )
+    assert result["checkpoint_results"] == []
 
 
 def test_missing_environment_time_limit(setup):
@@ -192,19 +203,27 @@ def test_missing_environment_time_limit(setup):
 def test_sequential_runs_are_independent(setup):
     other_env = Mock()
     other_env.spec = None
-    other_agent = object()
+    other_agent = Mock()
+    other_agent.get_checkpoint_models.return_value = {"actor": object(), "critic_1": object()}
     other_trainer = Mock()
-    other_trainer.train.return_value = setup.training
+    other_trainer.train.side_effect = lambda: _train_with_checkpoints(setup, [3])
+    setup.train.side_effect = lambda: _train_with_checkpoints(setup, [2, 3])
     setup.calls.environment.side_effect = [(setup.env, setup.spec), (other_env, setup.spec)]
     setup.calls.agent.side_effect = [(setup.agent, setup.params), (other_agent, setup.params)]
     setup.calls.trainer.side_effect = [setup.calls.trainer.return_value, other_trainer]
     first = setup.orchestrator.run(setup.config_path)
     second = setup.orchestrator.run(setup.config_path)
     assert first != second
-    assert [(result["status"], overwrite) for result, overwrite in setup.snapshots] == [
-        ("running", False), ("completed", True), ("running", False), ("completed", True),
+    assert [result["status"] for result in setup.snapshots] == [
+        "running", "completed", "running", "completed",
     ]
-    ids = [result["run_id"] for result, _ in setup.snapshots]
+    ids = [result["run_id"] for result in setup.snapshots]
+    assert [result["checkpoint_results"] for result in setup.snapshots] == [
+        [], [_checkpoint_success(2), _checkpoint_success(3)], [], [_checkpoint_success(3)],
+    ]
+    assert [call.args[:2] for call in setup.calls.checkpoint.call_args_list] == [
+        (ids[0], 2), (ids[0], 3), (ids[2], 3),
+    ]
     assert ids[0] == ids[1] == first.parent.name
     assert ids[2] == ids[3] == second.parent.name
     assert ids[0] != ids[2]
@@ -227,6 +246,7 @@ def test_preparation_failure(setup, stage, owns_env):
     with pytest.raises(type(error)) as caught:
         setup.orchestrator.run(setup.config_path)
     assert caught.value is error
+    setup.calls.create.assert_not_called()
     setup.calls.save.assert_not_called()
     assert setup.env.close.call_count == int(owns_env)
     setup.train.assert_not_called()
@@ -236,14 +256,15 @@ def test_registration_failure(setup):
     error = StorageRunCreationError("registration failed")
     cause = OSError("directory creation failed")
     error.__cause__ = cause
-    setup.failures[False] = error
+    setup.calls.create.side_effect = error
     with pytest.raises(StorageRunCreationError) as caught:
         setup.orchestrator.run(setup.config_path)
     assert caught.value is error
     assert caught.value.__cause__ is cause
-    assert [(result["status"], overwrite) for result, overwrite in setup.snapshots] == [
-        ("running", False),
-    ]
+    assert setup.snapshots == []
+    setup.calls.create.assert_called_once()
+    setup.calls.save.assert_not_called()
+    setup.calls.checkpoint.assert_not_called()
     setup.env.close.assert_called_once_with()
     setup.train.assert_not_called()
     assert_no_saved_note(error)
@@ -268,9 +289,9 @@ def test_initial_write_failure(setup, close_fails, export_fails):
     error = StorageJSONWriteError("initial export failed")
     cause = OSError("initial write cause")
     error.__cause__ = cause
-    setup.failures[False] = error
+    setup.failures["initial"] = error
     if export_fails:
-        setup.failures[True] = StorageJSONWriteError("final export failed")
+        setup.failures["final"] = StorageJSONWriteError("final export failed")
     if close_fails:
         setup.env.close.side_effect = OSError("close failed")
     with pytest.raises(StorageJSONWriteError) as caught:
@@ -329,7 +350,7 @@ def test_success_with_finalization_failure(setup, close_fails, export_fails):
     close_error = OSError("close failed") if close_fails else None
     export_error = StorageJSONWriteError("final export failed") if export_fails else None
     setup.env.close.side_effect = close_error
-    setup.failures[True] = export_error
+    setup.failures["final"] = export_error
     with pytest.raises(RunFinalizationError) as caught:
         setup.orchestrator.run(setup.config_path)
     error = caught.value
@@ -362,7 +383,7 @@ def test_primary_training_error_has_priority(setup, error_type, close_fails, exp
     primary.__cause__ = cause
     setup.train.side_effect = primary
     setup.env.close.side_effect = OSError("close failed") if close_fails else None
-    setup.failures[True] = StorageJSONWriteError("export failed") if export_fails else None
+    setup.failures["final"] = StorageJSONWriteError("export failed") if export_fails else None
     with pytest.raises(error_type) as caught:
         setup.orchestrator.run(setup.config_path)
     assert caught.value is primary
@@ -383,3 +404,118 @@ def test_primary_training_error_has_priority(setup, error_type, close_fails, exp
         assert_no_saved_note(primary)
     else:
         assert_saved_note(primary, path)
+
+
+# Checkpoint lifecycle (subphase 2.2).
+
+
+def _checkpoint_success(step):
+    return {"global_step": step, "success": True, "error": None}
+
+
+def _train_with_checkpoints(setup, steps):
+    callback = setup.calls.trainer.call_args.kwargs["checkpoint_callback"]
+    for step in steps:
+        callback(step)
+    return setup.training
+
+
+@pytest.mark.parametrize("failed_step", [None, 2, 3])
+def test_checkpoint_history_and_expected_failure(setup, capsys, failed_step):
+    first_models = {"actor": object(), "critic_1": object()}
+    final_models = {"actor": object(), "critic_1": object()}
+    setup.agent.get_checkpoint_models.side_effect = [first_models, final_models]
+    error = StorageCheckpointWriteError("checkpoint write failed")
+    error.__cause__ = OSError("disk write failed")
+
+    def save_checkpoint(run_id, step, models):
+        if step == failed_step:
+            raise error
+        return setup.runs / run_id / "checkpoints" / str(step)
+
+    setup.calls.checkpoint.side_effect = save_checkpoint
+    setup.train.side_effect = lambda: _train_with_checkpoints(setup, [2, 3])
+
+    path = setup.orchestrator.run(setup.config_path)
+
+    saved_path, result = assert_finalization(setup, "completed")
+    assert path == saved_path
+    assert result["training_result"] == setup.training
+    assert result["error"] is None
+    assert result["cleanup_error"] is None
+    assert setup.snapshots[0]["checkpoint_results"] == []
+    history = result["checkpoint_results"]
+    assert [entry["global_step"] for entry in history] == [2, 3]
+    assert setup.agent.get_checkpoint_models.call_count == 2
+    calls = setup.calls.checkpoint.call_args_list
+    assert len(calls) == 2
+    for call, step, models in zip(calls, [2, 3], [first_models, final_models], strict = True):
+        assert call.args[:2] == (result["run_id"], step)
+        assert call.args[2] is models
+    for step, entry in zip([2, 3], history, strict = True):
+        if step == failed_step:
+            assert entry["success"] is False
+            assert entry["error"]["type"] == "StorageCheckpointWriteError"
+            assert entry["error"]["message"] == str(error)
+            assert "disk write failed" in entry["error"]["traceback"]
+        else:
+            assert entry == _checkpoint_success(step)
+    stderr = capsys.readouterr().err
+    if failed_step is None:
+        assert stderr == ""
+    else:
+        assert result["run_id"] in stderr
+        assert f"step {failed_step}" in stderr
+        assert str(error) in stderr
+
+
+@pytest.mark.parametrize("source,error_type,wrapper,status", [
+    ("checkpoint", RuntimeError, TrainingError, "failed"),
+    ("checkpoint", KeyboardInterrupt, TrainingInterruptedError, "stopped"),
+    ("models", StorageCheckpointWriteError, TrainingError, "failed"),
+])
+def test_unexpected_callback_error_preserves_history(setup, source, error_type, wrapper, status):
+    cause = error_type("callback failed unexpectedly")
+    models = setup.agent.get_checkpoint_models.return_value
+    if source == "models":
+        setup.agent.get_checkpoint_models.side_effect = [models, cause]
+    else:
+        setup.calls.checkpoint.side_effect = [None, cause]
+
+    def train():
+        # Simulate the real Trainer's public error contract, not its internals.
+        try:
+            _train_with_checkpoints(setup, [2, 3])
+        except (Exception, KeyboardInterrupt) as exc:
+            raise wrapper("training callback failed", setup.training) from exc
+        pytest.fail("unexpected callback failure was swallowed")
+
+    setup.train.side_effect = train
+    with pytest.raises(wrapper) as caught:
+        setup.orchestrator.run(setup.config_path)
+
+    assert type(caught.value) is wrapper
+    assert caught.value.__cause__ is cause
+    _, result = assert_finalization(setup, status)
+    assert result["training_result"] == setup.training
+    assert result["checkpoint_results"] == [_checkpoint_success(2)]
+    assert result["error"]["type"] == wrapper.__name__
+    assert str(cause) in result["error"]["traceback"]
+    assert setup.calls.checkpoint.call_count == (1 if source == "models" else 2)
+
+
+def test_training_interruption_after_checkpoint_preserves_history(setup):
+    error = TrainingInterruptedError("training interrupted", setup.training)
+
+    def train():
+        _train_with_checkpoints(setup, [2])
+        raise error
+
+    setup.train.side_effect = train
+    with pytest.raises(TrainingInterruptedError) as caught:
+        setup.orchestrator.run(setup.config_path)
+
+    assert caught.value is error
+    _, result = assert_finalization(setup, "stopped")
+    assert result["checkpoint_results"] == [_checkpoint_success(2)]
+    setup.calls.checkpoint.assert_called_once()
